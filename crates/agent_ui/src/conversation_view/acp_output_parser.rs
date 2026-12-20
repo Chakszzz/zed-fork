@@ -220,6 +220,112 @@ fn capitalize_word(word: &str) -> String {
     formatted
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ToolInputMetadata {
+    pub summary: Option<String>,
+    pub action_in_progress: Option<String>,
+    pub explicit_summary: Option<String>,
+    pub explicit_action: Option<String>,
+    pub command: Option<String>,
+    pub working_dir: Option<String>,
+}
+
+pub(crate) fn extract_tool_input_metadata(raw_input: &Value) -> ToolInputMetadata {
+    let owned_map;
+    let map = match raw_input {
+        Value::Object(map) => map,
+        Value::String(text) => {
+            let candidate = unwrap_code_fence(text);
+            let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(candidate) else {
+                return ToolInputMetadata::default();
+            };
+            owned_map = parsed;
+            &owned_map
+        }
+        _ => return ToolInputMetadata::default(),
+    };
+
+    let explicit_summary = first_normalized_label(map, &["toolSummary", "tool_summary"]);
+    let explicit_action = first_normalized_label(map, &["toolAction", "tool_action"]);
+    let description_summary = map
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|text| {
+            let trimmed = text.trim();
+            !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.chars().count() <= 140
+        })
+        .and_then(normalize_single_line_label);
+    let summary = explicit_summary
+        .clone()
+        .or_else(|| first_normalized_label(map, &["summary"]))
+        .or(description_summary)
+        .or_else(|| explicit_action.clone());
+    let action_in_progress = explicit_action.clone().or_else(|| summary.clone());
+    let command = first_command_field(map, &["CommandLine", "command_line", "command", "cmd"]);
+    let working_dir = first_normalized_label(map, &["Cwd", "cwd", "working_dir", "workingDirectory"]);
+
+    ToolInputMetadata {
+        summary,
+        action_in_progress,
+        explicit_summary,
+        explicit_action,
+        command,
+        working_dir,
+    }
+}
+
+pub(crate) fn extract_exit_code(raw_output: &Value) -> Option<i64> {
+    match parse_raw_output(raw_output)? {
+        ParsedToolOutput::CommandExecution(command) => command.exit_code,
+        ParsedToolOutput::McpResult(mcp) => match mcp.nested_output.as_deref() {
+            Some(ParsedToolOutput::CommandExecution(command)) => command.exit_code,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn unwrap_code_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    strip_single_code_fence(trimmed)
+        .map(|inner| inner.trim_matches(|character| character == '\r' || character == '\n'))
+        .unwrap_or(trimmed)
+}
+
+fn first_normalized_label(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = map.get(*key).and_then(Value::as_str)
+            && let Some(normalized) = normalize_single_line_label(value)
+        {
+            return Some(normalized);
+        }
+    }
+    None
+}
+
+fn first_command_field(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(command) = map.get(*key).and_then(value_to_command_string) {
+            return Some(command);
+        }
+    }
+    None
+}
+
+fn normalize_single_line_label(raw: &str) -> Option<String> {
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    if joined.chars().count() > 160 {
+        let mut truncated: String = joined.chars().take(159).collect();
+        truncated.push('…');
+        Some(truncated)
+    } else {
+        Some(joined)
+    }
+}
+
 fn strip_single_code_fence(text: &str) -> Option<&str> {
     let without_open = text.strip_prefix("```")?;
     let (info_line, body) = without_open.split_once('\n')?;
@@ -289,6 +395,15 @@ fn parse_string_output(text: &str, depth: usize) -> Option<ParsedToolOutput> {
 
     if let Some(files) = parse_multiline_file_list(candidate) {
         return Some(ParsedToolOutput::SearchMatches(files));
+    }
+
+    let (exit_code, cleaned_stdout) = clean_command_output(candidate);
+    if exit_code.is_some() {
+        return Some(ParsedToolOutput::CommandExecution(ParsedCommandExecution {
+            exit_code,
+            stdout: cleaned_stdout,
+            ..Default::default()
+        }));
     }
 
     None
@@ -537,6 +652,9 @@ fn parse_command_execution(map: &Map<String, Value>) -> Option<ParsedCommandExec
             || map.contains_key("exit_code")
             || map.contains_key("exitCode")
             || map.contains_key("command")
+            || map.contains_key("CommandLine")
+            || map.contains_key("command_line")
+            || map.contains_key("cmd")
             || map.contains_key("duration_ms")
             || map.contains_key("durationMs"));
 
@@ -553,11 +671,13 @@ fn parse_command_execution(map: &Map<String, Value>) -> Option<ParsedCommandExec
         return None;
     }
 
-    let command = map
-        .get("command")
-        .or_else(|| metadata_map.and_then(|metadata| metadata.get("command")))
-        .and_then(value_to_command_string);
-    let stdout = non_empty_string_field(
+    let command = first_command_field(map, &["command", "CommandLine", "command_line", "cmd"])
+        .or_else(|| {
+            metadata_map.and_then(|metadata| {
+                first_command_field(metadata, &["command", "CommandLine", "command_line", "cmd"])
+            })
+        });
+    let raw_stdout = non_empty_string_field(
         map,
         &["stdout", "formatted_output", "formattedOutput", "output"],
     )
@@ -565,14 +685,20 @@ fn parse_command_execution(map: &Map<String, Value>) -> Option<ParsedCommandExec
         metadata_map
             .and_then(|metadata| non_empty_string_field(metadata, &["stdout", "output"]))
     });
+    let (prefix_exit_code, stdout) = match raw_stdout {
+        Some(raw) => clean_command_output(&raw),
+        None => (None, None),
+    };
     let stderr = non_empty_string_field(map, &["stderr"])
-        .or_else(|| metadata_map.and_then(|metadata| non_empty_string_field(metadata, &["stderr"])));
+        .or_else(|| metadata_map.and_then(|metadata| non_empty_string_field(metadata, &["stderr"])))
+        .and_then(|raw| normalize_output_lines(&raw));
     let exit_code = map
         .get("exit_code")
         .or_else(|| map.get("exitCode"))
         .or_else(|| map.get("exit"))
         .and_then(Value::as_i64)
-        .or(metadata_exit_code);
+        .or(metadata_exit_code)
+        .or(prefix_exit_code);
     let duration_ms = map
         .get("duration_ms")
         .or_else(|| map.get("durationMs"))
@@ -592,6 +718,72 @@ fn parse_command_execution(map: &Map<String, Value>) -> Option<ParsedCommandExec
         duration_ms,
         error,
     })
+}
+
+fn normalize_output_lines(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let start = lines.iter().position(|line| !line.trim().is_empty())?;
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(start, |index| index + 1);
+    Some(lines[start..end].join("\n"))
+}
+
+fn clean_command_output(raw: &str) -> (Option<i64>, Option<String>) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut start = 0;
+    while start < lines.len() && lines[start].trim().is_empty() {
+        start += 1;
+    }
+
+    let mut extracted_exit_code = None;
+    if let Some(first_line) = lines.get(start) {
+        let trimmed = first_line.trim();
+        let prefix = "command exited with code ";
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(prefix))
+            && let Some(after_prefix) = trimmed.get(prefix.len()..)
+        {
+            let token = after_prefix
+                .split(|character: char| character == '.' || character.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if let Ok(code) = token.parse::<i64>() {
+                extracted_exit_code = Some(code);
+                start += 1;
+                while start < lines.len() && lines[start].trim().is_empty() {
+                    start += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(header_line) = lines.get(start) {
+        let trimmed = header_line.trim();
+        if trimmed.eq_ignore_ascii_case("command output:")
+            || (extracted_exit_code.is_some() && trimmed.eq_ignore_ascii_case("output:"))
+        {
+            start += 1;
+            while start < lines.len() && lines[start].trim().is_empty() {
+                start += 1;
+            }
+        }
+    }
+
+    let mut end = lines.len();
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+
+    if start >= end {
+        (extracted_exit_code, None)
+    } else {
+        (extracted_exit_code, Some(lines[start..end].join("\n")))
+    }
 }
 
 fn value_to_command_string(value: &Value) -> Option<String> {
@@ -1337,5 +1529,81 @@ mod tests {
             }
             other => panic!("expected CommandExecution from double-encoded JSON, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_clean_antigravity_command_output_and_crlf() {
+        let payload = json!({
+            "output": "Command exited with code 0.\n\nCommand output:\n\r\n\r\n    Directory: C:\\Users\r\n\r\nMode   Name\r\n----   ----\r\nd----  FL CLOUD Sounds\r\n",
+            "exit_code": 0
+        });
+        match parse_raw_output(&payload) {
+            Some(ParsedToolOutput::CommandExecution(command)) => {
+                assert_eq!(command.exit_code, Some(0));
+                assert_eq!(
+                    command.stdout.as_deref(),
+                    Some("    Directory: C:\\Users\n\nMode   Name\n----   ----\nd----  FL CLOUD Sounds")
+                );
+            }
+            other => panic!("expected CommandExecution, got {other:?}"),
+        }
+        assert_eq!(extract_exit_code(&payload), Some(0));
+
+        let plain = "Command exited with code 1.\n\nCommand output:\npermission denied\r\n";
+        match parse_json_text(plain) {
+            Some(ParsedToolOutput::CommandExecution(command)) => {
+                assert_eq!(command.exit_code, Some(1));
+                assert_eq!(command.stdout.as_deref(), Some("permission denied"));
+            }
+            other => panic!("expected CommandExecution from plain wrapper, got {other:?}"),
+        }
+
+        let empty = "Command exited with code 0.\n\nCommand output:\n\r\n\r\n";
+        match parse_json_text(empty) {
+            Some(ParsedToolOutput::CommandExecution(command)) => {
+                assert_eq!(command.exit_code, Some(0));
+                assert_eq!(command.stdout, None);
+            }
+            other => panic!("expected empty CommandExecution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extract_tool_input_metadata_and_unwrap_code_fence() {
+        let input = json!({
+            "CommandLine": "Get-ChildItem -Force",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "List directory contents",
+            "toolAction": "Listing directory contents",
+            "Cwd": "C:\\Users\\User"
+        });
+        let meta = extract_tool_input_metadata(&input);
+        assert_eq!(meta.summary.as_deref(), Some("List directory contents"));
+        assert_eq!(
+            meta.action_in_progress.as_deref(),
+            Some("Listing directory contents")
+        );
+        assert_eq!(
+            meta.explicit_summary.as_deref(),
+            Some("List directory contents")
+        );
+        assert_eq!(
+            meta.explicit_action.as_deref(),
+            Some("Listing directory contents")
+        );
+        assert_eq!(meta.command.as_deref(), Some("Get-ChildItem -Force"));
+        assert_eq!(meta.working_dir.as_deref(), Some("C:\\Users\\User"));
+
+        let long_desc = "a".repeat(141);
+        let ignored_multiline = json!({ "description": "line one\nline two" });
+        let ignored_long = json!({ "description": long_desc });
+        assert_eq!(extract_tool_input_metadata(&ignored_multiline).summary, None);
+        assert_eq!(extract_tool_input_metadata(&ignored_long).summary, None);
+
+        assert_eq!(
+            unwrap_code_fence("```json\n{\"a\": 1}\n```"),
+            "{\"a\": 1}"
+        );
+        assert_eq!(unwrap_code_fence("plain command"), "plain command");
     }
 }

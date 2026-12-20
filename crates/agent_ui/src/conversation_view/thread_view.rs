@@ -9853,10 +9853,22 @@ impl ThreadView {
         ));
         let border_color = cx.theme().colors().border.opacity(0.6);
 
-        let working_dir = working_dir
+        let input_meta = tool_call
+            .raw_input
             .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "current directory".to_string());
+            .map(acp_output_parser::extract_tool_input_metadata)
+            .unwrap_or_default();
+        let explicit_summary = if !command_finished && !needs_confirmation {
+            input_meta.explicit_action.or(input_meta.explicit_summary)
+        } else {
+            input_meta.explicit_summary.or(input_meta.explicit_action)
+        };
+        let working_dir = explicit_summary.unwrap_or_else(|| {
+            working_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "current directory".to_string())
+        });
 
         let command_element = self.render_collapsible_command(
             header_group.clone(),
@@ -10240,6 +10252,22 @@ impl ThreadView {
             )
     }
 
+    fn render_raw_json_markdown(
+        &self,
+        markdown: Entity<Markdown>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> MarkdownElement {
+        let mut style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        style.code_block_overflow_x_scroll = false;
+        self.render_markdown(markdown, style, cx)
+            .code_block_renderer(CodeBlockRenderer::Default {
+                copy_button_visibility: CopyButtonVisibility::Hidden,
+                wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+                border: false,
+            })
+    }
+
     fn render_raw_payload_sections(
         &self,
         entry_ix: usize,
@@ -10257,7 +10285,8 @@ impl ThreadView {
         v_flex()
             .w_full()
             .when_some(tool_call.raw_input_markdown.clone(), |this, input| {
-                let raw_text = input.read(cx).source().to_string();
+                let raw_text =
+                    acp_output_parser::unwrap_code_fence(&input.read(cx).source()).to_string();
                 this.child(
                     v_flex()
                         .debug_selector(move || format!("tool-call-raw-input-section-{entry_ix}"))
@@ -10282,16 +10311,13 @@ impl ThreadView {
                                 .id(("tool-call-raw-input-markdown", entry_ix))
                                 .max_h(rems(16.))
                                 .overflow_y_scroll()
-                                .child(self.render_markdown(
-                                    input,
-                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                    cx,
-                                )),
+                                .child(self.render_raw_json_markdown(input, window, cx)),
                         ),
                 )
             })
             .when_some(tool_call.raw_output_markdown.clone(), |this, output| {
-                let raw_text = output.read(cx).source().to_string();
+                let raw_text =
+                    acp_output_parser::unwrap_code_fence(&output.read(cx).source()).to_string();
                 this.child(
                     v_flex()
                         .debug_selector(move || format!("tool-call-raw-output-section-{entry_ix}"))
@@ -10316,11 +10342,7 @@ impl ThreadView {
                                 .id(("tool-call-raw-output-markdown", entry_ix))
                                 .max_h(rems(24.))
                                 .overflow_y_scroll()
-                                .child(self.render_markdown(
-                                    output,
-                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                    cx,
-                                )),
+                                .child(self.render_raw_json_markdown(output, window, cx)),
                         ),
                 )
             })
@@ -10385,6 +10407,44 @@ impl ThreadView {
         );
         let has_image_content = tool_call.content().iter().any(|c| c.image().is_some());
 
+        let input_meta = tool_call
+            .raw_input
+            .as_ref()
+            .map(acp_output_parser::extract_tool_input_metadata)
+            .unwrap_or_default();
+        let execute_summary = if is_terminal_tool {
+            if is_in_progress {
+                input_meta
+                    .action_in_progress
+                    .as_deref()
+                    .or(input_meta.summary.as_deref())
+            } else {
+                input_meta
+                    .summary
+                    .as_deref()
+                    .or(input_meta.action_in_progress.as_deref())
+            }
+        } else {
+            None
+        };
+        let execute_command_text = is_terminal_tool
+            .then(|| {
+                input_meta.command.clone().or_else(|| {
+                    let source = tool_call.label.read(cx).source();
+                    let unwrapped = acp_output_parser::unwrap_code_fence(&source);
+                    (!unwrapped.is_empty()).then(|| unwrapped.to_string())
+                })
+            })
+            .flatten();
+        let header_exit_code = (is_terminal_tool && !is_in_progress && !needs_confirmation)
+            .then(|| {
+                tool_call
+                    .raw_output
+                    .as_ref()
+                    .and_then(acp_output_parser::extract_exit_code)
+            })
+            .flatten();
+
         let show_raw_output = self.is_raw_output_mode(&tool_call.id, cx);
         let has_raw_payload = tool_call.raw_input_markdown.is_some()
             || tool_call.raw_output_markdown.is_some()
@@ -10398,7 +10458,9 @@ impl ThreadView {
         let show_raw_input_section = show_raw_output && tool_call.raw_input_markdown.is_some();
         let has_output_content = !tool_call.content().is_empty() || tool_call.raw_output.is_some();
 
-        let has_content = has_output_content || show_raw_input_section;
+        let has_content = has_output_content
+            || show_raw_input_section
+            || (is_terminal_tool && execute_summary.is_some() && execute_command_text.is_some());
         let use_card_layout = needs_confirmation
             || is_edit
             || is_terminal_tool
@@ -10517,15 +10579,7 @@ impl ThreadView {
                                     .when(is_raw_input_expanded, |this| {
                                         this.children(tool_call.raw_input_markdown.clone().map(
                                             |input| {
-                                                self.render_markdown(
-                                                    input,
-                                                    MarkdownStyle::themed(
-                                                        MarkdownFont::Agent,
-                                                        window,
-                                                        cx,
-                                                    ),
-                                                    cx,
-                                                )
+                                                self.render_raw_json_markdown(input, window, cx)
                                             },
                                         ))
                                     }),
@@ -10610,6 +10664,8 @@ impl ThreadView {
                             0,
                             &parsed,
                             use_card_layout,
+                            is_terminal_tool && header_exit_code.is_some(),
+                            is_terminal_tool,
                             window,
                             cx,
                         ))
@@ -10704,6 +10760,19 @@ impl ThreadView {
                 if is_terminal_tool {
                     let execute_header_id =
                         SharedString::from(format!("execute-tool-header-{entry_ix}"));
+                    let buffer_font = theme_settings::ThemeSettings::get_global(cx)
+                        .buffer_font
+                        .family
+                        .clone();
+                    let status_colors = cx.theme().status();
+                    let command_tooltip = (execute_summary.is_some())
+                        .then(|| execute_command_text.as_deref())
+                        .flatten()
+                        .map(|command| format!("$ {command}"));
+                    let show_command_chip = execute_summary.is_some()
+                        && (is_open || needs_confirmation)
+                        && !show_raw_output
+                        && execute_command_text.is_some();
                     this.child(
                         h_flex()
                             .id(execute_header_id)
@@ -10714,6 +10783,9 @@ impl ThreadView {
                             .justify_between()
                             .rounded_t(rems_from_px(5_f32))
                             .bg(self.tool_card_header_bg(cx))
+                            .when_some(command_tooltip, |this, tooltip| {
+                                this.tooltip(Tooltip::text(tooltip))
+                            })
                             .when(is_collapsible, |this| {
                                 let id = tool_call.id.clone();
                                 this.cursor_pointer()
@@ -10731,32 +10803,107 @@ impl ThreadView {
                             })
                             .child(
                                 h_flex()
+                                    .min_w_0()
+                                    .flex_1()
                                     .gap_1p5()
+                                    .items_center()
                                     .child(
-                                        Icon::new(IconName::ToolTerminal)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted),
+                                        div().flex_none().child(
+                                            Icon::new(IconName::ToolTerminal)
+                                                .size(IconSize::Small)
+                                                .color(Color::Muted),
+                                        ),
                                     )
-                                    .child(
+                                    .child(if let Some(summary) = execute_summary {
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .debug_selector(move || {
+                                                format!("execute-tool-summary-{entry_ix}")
+                                            })
+                                            .child(
+                                                Label::new(summary.to_string())
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Default)
+                                                    .truncate(),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         Label::new("Run Command")
                                             .buffer_font(cx)
                                             .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    ),
+                                            .color(Color::Muted)
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 h_flex()
+                                    .flex_none()
                                     .gap_1()
+                                    .items_center()
+                                    .when_some(header_exit_code, |this, exit_code| {
+                                        let is_success = exit_code == 0;
+                                        let (bg, border, text_color) = if is_success {
+                                            (
+                                                status_colors.success_background,
+                                                status_colors.success_border,
+                                                Color::Success,
+                                            )
+                                        } else {
+                                            (
+                                                status_colors.error_background,
+                                                status_colors.error_border,
+                                                Color::Error,
+                                            )
+                                        };
+                                        this.child(
+                                            h_flex()
+                                                .id(("execute-exit-badge", entry_ix))
+                                                .debug_selector(move || {
+                                                    format!("execute-tool-exit-badge-{entry_ix}")
+                                                })
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(border)
+                                                .bg(bg.opacity(0.35))
+                                                .gap_0p5()
+                                                .items_center()
+                                                .tooltip(Tooltip::text(format!(
+                                                    "Exited with code {exit_code}"
+                                                )))
+                                                .child(
+                                                    Icon::new(if is_success {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Close
+                                                    })
+                                                    .size(IconSize::XSmall)
+                                                    .color(text_color),
+                                                )
+                                                .child(
+                                                    Label::new(exit_code.to_string())
+                                                        .size(LabelSize::XSmall)
+                                                        .color(text_color)
+                                                        .buffer_font(cx),
+                                                ),
+                                        )
+                                    })
                                     .when(is_in_progress && !needs_confirmation, |this| {
                                         this.child(SpinnerLabel::new().size(LabelSize::Small))
                                     })
-                                    .when(failed_or_canceled, |this| {
-                                        this.child(
-                                            Icon::new(IconName::Close)
-                                                .color(Color::Error)
-                                                .size(IconSize::Small),
-                                        )
-                                    })
+                                    .when(
+                                        failed_or_canceled
+                                            && !header_exit_code.is_some_and(|code| code != 0),
+                                        |this| {
+                                            this.child(
+                                                Icon::new(IconName::Close)
+                                                    .color(Color::Error)
+                                                    .size(IconSize::Small),
+                                            )
+                                        },
+                                    )
                                     .when(
                                         tool_call.status() == ToolCallStatus::Paused,
                                         |this| {
@@ -10833,16 +10980,68 @@ impl ThreadView {
                                     }),
                             ),
                     )
-                    .child(
-                        self.render_collapsible_command(
-                            card_header_id.clone(),
-                            false,
-                            tool_call.label.clone(),
-                            window,
-                            cx,
+                    .when(show_command_chip, |this| {
+                        if let Some(command_text) = execute_command_text.clone() {
+                            this.child(
+                                h_flex()
+                                    .debug_selector(move || {
+                                        format!("execute-tool-command-chip-{entry_ix}")
+                                    })
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_start()
+                                    .justify_between()
+                                    .border_t_1()
+                                    .border_color(self.tool_card_border_color(cx))
+                                    .bg(cx.theme().colors().surface_background.opacity(0.45))
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap_1()
+                                            .items_start()
+                                            .child(
+                                                Label::new("$")
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Accent)
+                                                    .buffer_font(cx),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .font_family(buffer_font.clone())
+                                                    .text_color(cx.theme().colors().text_muted)
+                                                    .child(command_text.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        CopyButton::new(
+                                            ("copy-execute-command", entry_ix),
+                                            command_text,
+                                        )
+                                        .tooltip_label("Copy Command"),
+                                    ),
+                            )
+                        } else {
+                            this
+                        }
+                    })
+                    .when(execute_summary.is_none(), |this| {
+                        this.child(
+                            self.render_collapsible_command(
+                                card_header_id.clone(),
+                                false,
+                                tool_call.label.clone(),
+                                window,
+                                cx,
+                            )
+                            .bg(self.tool_card_header_bg(cx)),
                         )
-                        .bg(self.tool_card_header_bg(cx)),
-                    )
+                    })
                 } else {
                     this.child(
                         h_flex()
@@ -12484,6 +12683,125 @@ impl ThreadView {
                 })
         };
 
+        let input_meta = tool_call
+            .raw_input
+            .as_ref()
+            .map(acp_output_parser::extract_tool_input_metadata)
+            .unwrap_or_default();
+        let explicit_summary = if matches!(
+            tool_call.status(),
+            ToolCallStatus::Pending | ToolCallStatus::InProgress
+        ) {
+            input_meta
+                .explicit_action
+                .as_deref()
+                .or(input_meta.explicit_summary.as_deref())
+        } else {
+            input_meta
+                .explicit_summary
+                .as_deref()
+                .or(input_meta.explicit_action.as_deref())
+        };
+        let label_content = if !is_edit
+            && let Some(summary) = explicit_summary
+        {
+            if has_location {
+                let basename = tool_call.locations[0]
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| tool_call.locations[0].path.display().to_string());
+                h_flex()
+                    .id(("open-tool-call-location", entry_ix))
+                    .debug_selector(move || format!("tool-call-summary-label-{entry_ix}"))
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div().min_w_0().child(
+                            Label::new(summary.to_string())
+                                .size(LabelSize::Small)
+                                .color(Color::Default)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(cx.theme().colors().element_background)
+                            .child(
+                                Label::new(basename)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .buffer_font(cx),
+                            ),
+                    )
+                    .tooltip(Tooltip::text("Go to File"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_tool_call_location(entry_ix, 0, window, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                let raw_label = acp_output_parser::unwrap_code_fence(&tool_call.label.read(cx).source())
+                    .to_string();
+                h_flex()
+                    .id(("tool-call-summary-label", entry_ix))
+                    .debug_selector(move || format!("tool-call-summary-label-{entry_ix}"))
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .when(!raw_label.is_empty(), |this| {
+                        this.tooltip(Tooltip::text(raw_label))
+                    })
+                    .child(
+                        Label::new(summary.to_string())
+                            .size(LabelSize::Small)
+                            .color(Color::Default)
+                            .truncate(),
+                    )
+                    .into_any_element()
+            }
+        } else if has_location {
+            h_flex()
+                .id(("open-tool-call-location", entry_ix))
+                .w_full()
+                .map(|this| {
+                    if use_card_layout {
+                        this.text_color(cx.theme().colors().text)
+                    } else {
+                        this.text_color(cx.theme().colors().text_muted)
+                    }
+                })
+                .child(
+                    self.render_markdown(
+                        tool_call.label.clone(),
+                        MarkdownStyle {
+                            prevent_mouse_interaction: true,
+                            ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
+                                .with_muted_text(cx)
+                        },
+                        cx,
+                    ),
+                )
+                .tooltip(Tooltip::text("Go to File"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_tool_call_location(entry_ix, 0, window, cx);
+                }))
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .child(self.render_markdown(
+                    tool_call.label.clone(),
+                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
+                    cx,
+                ))
+                .into_any_element()
+        };
+
         h_flex()
             .relative()
             .w_full()
@@ -12510,43 +12828,7 @@ impl ThreadView {
                     )
                     .child(tool_icon),
             )
-            .child(if has_location {
-                h_flex()
-                    .id(("open-tool-call-location", entry_ix))
-                    .w_full()
-                    .map(|this| {
-                        if use_card_layout {
-                            this.text_color(cx.theme().colors().text)
-                        } else {
-                            this.text_color(cx.theme().colors().text_muted)
-                        }
-                    })
-                    .child(
-                        self.render_markdown(
-                            tool_call.label.clone(),
-                            MarkdownStyle {
-                                prevent_mouse_interaction: true,
-                                ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
-                                    .with_muted_text(cx)
-                            },
-                            cx,
-                        ),
-                    )
-                    .tooltip(Tooltip::text("Go to File"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tool_call_location(entry_ix, 0, window, cx);
-                    }))
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .w_full()
-                    .child(self.render_markdown(
-                        tool_call.label.clone(),
-                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
-                        cx,
-                    ))
-                    .into_any()
-            })
+            .child(label_content)
             .when(!is_edit, |this| this.child(gradient_overlay))
     }
 
@@ -13401,6 +13683,8 @@ impl ThreadView {
                     context_ix,
                     &parsed,
                     card_layout,
+                    false,
+                    false,
                     window,
                     cx,
                 );
@@ -13520,6 +13804,8 @@ impl ThreadView {
         content_ix: usize,
         parsed: &ParsedToolOutput,
         card_layout: bool,
+        suppress_exit_badge: bool,
+        suppress_command_chip: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -13528,6 +13814,8 @@ impl ThreadView {
             content_ix,
             parsed,
             0,
+            suppress_exit_badge,
+            suppress_command_chip,
             window,
             cx,
         );
@@ -13556,13 +13844,20 @@ impl ThreadView {
         content_ix: usize,
         parsed: &ParsedToolOutput,
         depth: usize,
+        suppress_exit_badge: bool,
+        suppress_command_chip: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         match parsed {
-            ParsedToolOutput::CommandExecution(command) => {
-                self.render_parsed_command_execution(entry_ix, content_ix, command, cx)
-            }
+            ParsedToolOutput::CommandExecution(command) => self.render_parsed_command_execution(
+                entry_ix,
+                content_ix,
+                command,
+                suppress_exit_badge,
+                suppress_command_chip,
+                cx,
+            ),
             ParsedToolOutput::McpResult(mcp) => {
                 self.render_parsed_mcp_result(entry_ix, content_ix, mcp, depth, window, cx)
             }
@@ -13746,13 +14041,18 @@ impl ThreadView {
         entry_ix: usize,
         content_ix: usize,
         command: &ParsedCommandExecution,
+        suppress_exit_badge: bool,
+        suppress_command_chip: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let selector = format!("acp-parsed-output-command-{entry_ix}-{content_ix}");
         let status_colors = cx.theme().status();
-        let has_metadata_row = command.exit_code.is_some()
-            || command.duration_ms.is_some()
-            || command.command.is_some();
+        let show_exit_badge = !suppress_exit_badge && command.exit_code.is_some();
+        let show_command_pill = !suppress_command_chip && command.command.is_some();
+        let has_stdout = command.stdout.is_some();
+        let has_metadata_row =
+            show_exit_badge || show_command_pill || (!has_stdout && command.duration_ms.is_some());
+        let has_any_body = has_stdout || command.stderr.is_some() || command.error.is_some();
 
         v_flex()
             .debug_selector(move || selector.clone())
@@ -13765,47 +14065,51 @@ impl ThreadView {
                         .flex_wrap()
                         .gap_1p5()
                         .items_center()
-                        .when_some(command.exit_code, |this, exit_code| {
-                            let is_success = exit_code == 0;
-                            let (bg, border, text_color) = if is_success {
-                                (
-                                    status_colors.success_background,
-                                    status_colors.success_border,
-                                    Color::Success,
+                        .when(show_exit_badge, |this| {
+                            if let Some(exit_code) = command.exit_code {
+                                let is_success = exit_code == 0;
+                                let (bg, border, text_color) = if is_success {
+                                    (
+                                        status_colors.success_background,
+                                        status_colors.success_border,
+                                        Color::Success,
+                                    )
+                                } else {
+                                    (
+                                        status_colors.error_background,
+                                        status_colors.error_border,
+                                        Color::Error,
+                                    )
+                                };
+                                this.child(
+                                    h_flex()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(bg.opacity(0.35))
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(if is_success {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Close
+                                            })
+                                            .size(IconSize::XSmall)
+                                            .color(text_color),
+                                        )
+                                        .child(
+                                            Label::new(format!("Exit {exit_code}"))
+                                                .size(LabelSize::XSmall)
+                                                .color(text_color)
+                                                .buffer_font(cx),
+                                        ),
                                 )
                             } else {
-                                (
-                                    status_colors.error_background,
-                                    status_colors.error_border,
-                                    Color::Error,
-                                )
-                            };
-                            this.child(
-                                h_flex()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(bg.opacity(0.35))
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(if is_success {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Close
-                                        })
-                                        .size(IconSize::XSmall)
-                                        .color(text_color),
-                                    )
-                                    .child(
-                                        Label::new(format!("Exit {exit_code}"))
-                                            .size(LabelSize::XSmall)
-                                            .color(text_color)
-                                            .buffer_font(cx),
-                                    ),
-                            )
+                                this
+                            }
                         })
                         .when_some(command.duration_ms, |this, duration_ms| {
                             this.child(
@@ -13824,20 +14128,24 @@ impl ThreadView {
                                     ),
                             )
                         })
-                        .when_some(command.command.as_ref(), |this, command_text| {
-                            this.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(cx.theme().colors().element_background)
-                                    .child(
-                                        Label::new(command_text.clone())
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted)
-                                            .buffer_font(cx),
-                                    ),
-                            )
+                        .when(show_command_pill, |this| {
+                            if let Some(command_text) = command.command.as_ref() {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().colors().element_background)
+                                        .child(
+                                            Label::new(command_text.clone())
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted)
+                                                .buffer_font(cx),
+                                        ),
+                                )
+                            } else {
+                                this
+                            }
                         }),
                 )
             })
@@ -13845,6 +14153,13 @@ impl ThreadView {
                 let copy_id = SharedString::from(format!("copy-stdout-{entry_ix}-{content_ix}"));
                 let scroll_id =
                     SharedString::from(format!("parsed-stdout-scroll-{entry_ix}-{content_ix}"));
+                let line_count = stdout.lines().count().max(1);
+                let mut output_meta = format!("· {}", pluralize("line", line_count));
+                if !has_metadata_row
+                    && let Some(duration_ms) = command.duration_ms
+                {
+                    output_meta.push_str(&format!(" · {duration_ms}ms"));
+                }
                 this.child(
                     v_flex()
                         .w_full()
@@ -13862,9 +14177,20 @@ impl ThreadView {
                                 .border_b_1()
                                 .border_color(self.tool_card_border_color(cx))
                                 .child(
-                                    Label::new("Output")
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Label::new("Output")
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(
+                                            Label::new(output_meta)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted)
+                                                .buffer_font(cx),
+                                        ),
                                 )
                                 .child(
                                     CopyButton::new(copy_id, stdout.clone())
@@ -13939,6 +14265,13 @@ impl ThreadView {
                     },
                     cx,
                 ))
+            })
+            .when(!has_any_body, |this| {
+                this.child(
+                    Label::new("No output")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
             })
             .into_any_element()
     }
@@ -14030,6 +14363,8 @@ impl ThreadView {
                         content_ix + 100,
                         nested,
                         depth + 1,
+                        false,
+                        false,
                         window,
                         cx,
                     ))

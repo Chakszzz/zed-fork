@@ -14900,6 +14900,105 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_antigravity_tool_summary_header_and_cleaned_output(cx: &mut TestAppContext) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_tool_call_card: true,
+                    expand_terminal_card: true,
+                    show_raw_output: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let exec_id = acp_v2::ToolCallId::new("antigravity-exec");
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(exec_id.clone())
+                        .title("Get-ChildItem -Force")
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_input(json!({
+                            "CommandLine": "Get-ChildItem -Force",
+                            "WaitMsBeforeAsync": 5000,
+                            "toolSummary": "List directory contents",
+                            "toolAction": "Listing directory contents"
+                        }))
+                        .raw_output(json!({
+                            "output": "Command exited with code 0.\n\nCommand output:\n\r\n\r\nline1\r\nline2\r\n",
+                            "exit_code": 0
+                        })),
+                    cx,
+                )
+                .expect("antigravity execute tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(acp_v2::ToolCallId::new("antigravity-read"))
+                        .title("Read README.md")
+                        .kind(acp_v2::ToolKind::Read)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_input(json!({
+                            "toolSummary": "Read project README"
+                        }))
+                        .raw_output(json!("hello world")),
+                    cx,
+                )
+                .expect("antigravity read tool call");
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(2400.)));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("execute-tool-summary-0").is_some());
+        assert!(cx.debug_bounds("execute-tool-exit-badge-0").is_some());
+        assert!(cx.debug_bounds("execute-tool-command-chip-0").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-command-0-0").is_some());
+        assert!(cx.debug_bounds("tool-call-summary-label-1").is_some());
+        assert!(cx.debug_bounds("tool-call-raw-input-section-0").is_none());
+        assert!(cx.debug_bounds("tool-call-raw-output-section-0").is_none());
+
+        // Collapse entry 0 and verify summary + exit badge stay visible while body hides.
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _cx| {
+                state.collapse_tool_call(&exec_id);
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("execute-tool-summary-0").is_some());
+        assert!(cx.debug_bounds("execute-tool-exit-badge-0").is_some());
+        assert!(cx.debug_bounds("execute-tool-command-chip-0").is_none());
+        assert!(cx.debug_bounds("acp-parsed-output-command-0-0").is_none());
+
+        // Toggle raw output on entry 0 and verify raw sections show and chip hides.
+        let toggle = cx
+            .debug_bounds("toggle-raw-output-0")
+            .expect("raw output toggle on antigravity execute card");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tool-call-raw-input-section-0").is_some());
+        assert!(cx.debug_bounds("tool-call-raw-output-section-0").is_some());
+        assert!(cx.debug_bounds("execute-tool-command-chip-0").is_none());
+    }
+
+    #[gpui::test]
     async fn test_awaiting_authorization_searches_visible_patch_content(cx: &mut TestAppContext) {
         use agent_client_protocol::v2::schema as acp_v2;
 
