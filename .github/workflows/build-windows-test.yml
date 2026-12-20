@@ -31,42 +31,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free disk space on C drive
+      - name: Check disk space
         shell: pwsh
         run: |
-          Write-Host "=== Disk space BEFORE cleanup ==="
-          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{Label="Used(GB)";Expression={[math]::Round($_.Used/1GB,2)}}, @{Label="Free(GB)";Expression={[math]::Round($_.Free/1GB,2)}} -AutoSize
-
-          $pathsToRemove = @(
-            "C:\Android",
-            "C:\ghcup",
-            "C:\msys64",
-            "C:\Strawberry",
-            "C:\Miniconda",
-            "C:\SeleniumWebDrivers",
-            "C:\rtools43",
-            "C:\rtools44",
-            "C:\hostedtoolcache\windows\CodeQL",
-            "C:\hostedtoolcache\windows\PyPy",
-            "C:\hostedtoolcache\windows\Ruby",
-            "C:\hostedtoolcache\windows\go",
-            "C:\Program Files\dotnet",
-            "C:\Program Files (x86)\Android"
-          )
-
-          foreach ($path in $pathsToRemove) {
-            if (Test-Path $path) {
-              Write-Host "Removing $path ..."
-              cmd /c "rmdir /s /q `"$path`"" 2>$null
-            }
-          }
-
-          Get-ChildItem "C:\hostedtoolcache\windows" -Filter "Java_*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "Removing $($_.FullName) ..."
-            cmd /c "rmdir /s /q `"$($_.FullName)`"" 2>$null
-          }
-
-          Write-Host "=== Disk space AFTER cleanup ==="
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{Label="Used(GB)";Expression={[math]::Round($_.Used/1GB,2)}}, @{Label="Free(GB)";Expression={[math]::Round($_.Free/1GB,2)}} -AutoSize
 
       - name: Cache Cargo registry and git dependencies
