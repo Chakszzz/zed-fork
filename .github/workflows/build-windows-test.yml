@@ -36,17 +36,6 @@ jobs:
         run: |
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{Label="Used(GB)";Expression={[math]::Round($_.Used/1GB,2)}}, @{Label="Free(GB)";Expression={[math]::Round($_.Free/1GB,2)}} -AutoSize
 
-      - name: Cache Cargo registry and git dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~\.cargo\registry\index
-            ~\.cargo\registry\cache
-            ~\.cargo\git\db
-          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            windows-cargo-
-
       - name: Verify Rust toolchain
         shell: pwsh
         run: |
@@ -56,6 +45,12 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           rustc --version
           cargo --version
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x86_64-release-fast
+          cache-on-failure: true
 
       - name: Verify Visual Studio toolchain and Spectre libraries
         shell: pwsh
@@ -118,6 +113,8 @@ jobs:
 
           $workspace = (Get-Location).Path
           $cargoOutDir = Join-Path $workspace "target\x86_64-pc-windows-msvc\release-fast"
+          $distDir = Join-Path $workspace "dist"
+          New-Item -Path $distDir -ItemType Directory -Force | Out-Null
           $metadata = cargo metadata --no-deps --offline --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object { $_.name -eq "zed" } | Select-Object -First 1 -ExpandProperty version)
           $channel = (Get-Content -Raw "crates/zed/RELEASE_CHANNEL").Trim()
@@ -128,8 +125,8 @@ jobs:
           if (-not (Test-Path $conptyDll) -or -not (Test-Path $openConsoleX64)) {
             Write-Host "Downloading ConPTY NuGet package..."
             $conptyUrl = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
-            $conptyZip = Join-Path $workspace "target\conpty.nupkg.zip"
-            $conptyExtract = Join-Path $workspace "target\conpty_extract"
+            $conptyZip = Join-Path $distDir "conpty.nupkg.zip"
+            $conptyExtract = Join-Path $distDir "conpty_extract"
             Invoke-WebRequest -Uri $conptyUrl -OutFile $conptyZip
             if (Test-Path $conptyExtract) { Remove-Item -Path $conptyExtract -Recurse -Force }
             Expand-Archive -Path $conptyZip -DestinationPath $conptyExtract -Force
@@ -138,7 +135,7 @@ jobs:
           }
 
           # 1. Assemble Portable directory (uploaded as single-zip GitHub artifact)
-          $portableRoot = Join-Path $workspace "target\portable\Zed-Dev-x86_64"
+          $portableRoot = Join-Path $distDir "portable\Zed-Dev-x86_64"
           if (Test-Path $portableRoot) { Remove-Item -Path $portableRoot -Recurse -Force }
           New-Item -Path "$portableRoot\bin" -ItemType Directory -Force | Out-Null
           New-Item -Path "$portableRoot\tools" -ItemType Directory -Force | Out-Null
@@ -188,7 +185,7 @@ jobs:
           $definitions = @{
             "AppId"          = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
             "AppIconName"    = "app-icon-dev"
-            "OutputDir"      = (Join-Path $workspace "target")
+            "OutputDir"      = $distDir
             "AppSetupName"   = "Zed-Dev-Setup-x86_64"
             "AppName"        = "Zed Dev"
             "AppDisplayName" = "Zed Dev"
@@ -210,7 +207,7 @@ jobs:
           Write-Host "Running Inno Setup: $iscc $($innoArgs -join ' ')"
           & $iscc @innoArgs
 
-          $installerExe = Join-Path $workspace "target\Zed-Dev-Setup-x86_64.exe"
+          $installerExe = Join-Path $distDir "Zed-Dev-Setup-x86_64.exe"
           if (-not (Test-Path $installerExe)) {
             throw "Expected installer not found at $installerExe"
           }
@@ -220,7 +217,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Zed-Dev-Installer-Windows-x86_64
-          path: target/Zed-Dev-Setup-x86_64.exe
+          path: dist/Zed-Dev-Setup-x86_64.exe
           retention-days: 14
           if-no-files-found: error
 
@@ -228,6 +225,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Zed-Dev-Portable-Windows-x86_64
-          path: target/portable
+          path: dist/portable
           retention-days: 14
           if-no-files-found: error
