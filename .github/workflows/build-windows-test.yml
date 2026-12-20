@@ -1,0 +1,266 @@
+name: Build Windows Test Binary (x86_64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - test/windows-acp-ui
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_windows_x86_64:
+    name: Build Windows x86_64 (Installer + Portable)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_FAST_DEBUG: "0"
+      ZED_RELEASE_CHANNEL: dev
+      RELEASE_CHANNEL: dev
+      RUST_BACKTRACE: "1"
+      # IMPORTANT: Do NOT set RUSTFLAGS; .cargo/config.toml sets required Windows flags.
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on C drive
+        shell: pwsh
+        run: |
+          Write-Host "=== Disk space BEFORE cleanup ==="
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{Label="Used(GB)";Expression={[math]::Round($_.Used/1GB,2)}}, @{Label="Free(GB)";Expression={[math]::Round($_.Free/1GB,2)}} -AutoSize
+
+          $pathsToRemove = @(
+            "C:\Android",
+            "C:\ghcup",
+            "C:\msys64",
+            "C:\Strawberry",
+            "C:\Miniconda",
+            "C:\SeleniumWebDrivers",
+            "C:\rtools43",
+            "C:\rtools44",
+            "C:\hostedtoolcache\windows\CodeQL",
+            "C:\hostedtoolcache\windows\PyPy",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\go",
+            "C:\Program Files\dotnet",
+            "C:\Program Files (x86)\Android"
+          )
+
+          foreach ($path in $pathsToRemove) {
+            if (Test-Path $path) {
+              Write-Host "Removing $path ..."
+              cmd /c "rmdir /s /q `"$path`"" 2>$null
+            }
+          }
+
+          Get-ChildItem "C:\hostedtoolcache\windows" -Filter "Java_*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "Removing $($_.FullName) ..."
+            cmd /c "rmdir /s /q `"$($_.FullName)`"" 2>$null
+          }
+
+          Write-Host "=== Disk space AFTER cleanup ==="
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{Label="Used(GB)";Expression={[math]::Round($_.Used/1GB,2)}}, @{Label="Free(GB)";Expression={[math]::Round($_.Free/1GB,2)}} -AutoSize
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            windows-cargo-
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Verify Visual Studio toolchain and Spectre libraries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio with C++ x64 build tools not found"
+          }
+          Write-Host "Found Visual Studio at: $vsPath"
+          "VS_INSTALL_PATH=$vsPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $spectreLibs = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC\*\lib\spectre\x64" -ErrorAction SilentlyContinue
+          if (-not $spectreLibs) {
+            Write-Host "Spectre-mitigated x64 libraries not found; installing..."
+            $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+              "modify",
+              "--installPath", "`"$vsPath`"",
+              "--add", "Microsoft.VisualStudio.Component.VC.Runtimes.x86.x64.Spectre",
+              "--quiet", "--norestart", "--nocache"
+            ) -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "vs_installer.exe failed with exit code $($proc.ExitCode)"
+            }
+          } else {
+            Write-Host "Spectre-mitigated x64 libraries present: $($spectreLibs.FullName -join ', ')"
+          }
+
+          cmake --version
+
+      - name: Build Zed, CLI, and Auto-Update Helper (release-fast)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $devShell = Join-Path $env:VS_INSTALL_PATH "Common7\Tools\Launch-VsDevShell.ps1"
+          Push-Location
+          & $devShell -Arch amd64 -HostArch amd64
+          Pop-Location
+
+          $channel = (Get-Content -Raw "crates/zed/RELEASE_CHANNEL").Trim()
+          $env:ZED_RELEASE_CHANNEL = $channel
+          $env:RELEASE_CHANNEL = $channel
+
+          Write-Host "Building Zed ($channel) for x86_64-pc-windows-msvc with profile release-fast (debug=0)..."
+          cargo build --profile release-fast --package zed --package cli --package auto_update_helper --target x86_64-pc-windows-msvc
+
+      - name: Package Portable bundle and Inno Setup Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $workspace = (Get-Location).Path
+          $cargoOutDir = Join-Path $workspace "target\x86_64-pc-windows-msvc\release-fast"
+          $metadata = cargo metadata --no-deps --offline --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq "zed" } | Select-Object -First 1 -ExpandProperty version)
+          $channel = (Get-Content -Raw "crates/zed/RELEASE_CHANNEL").Trim()
+          Write-Host "Packaging Zed $version (channel: $channel)"
+
+          $conptyDll = Join-Path $cargoOutDir "conpty.dll"
+          $openConsoleX64 = Join-Path $cargoOutDir "x64\OpenConsole.exe"
+          if (-not (Test-Path $conptyDll) -or -not (Test-Path $openConsoleX64)) {
+            Write-Host "Downloading ConPTY NuGet package..."
+            $conptyUrl = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
+            $conptyZip = Join-Path $workspace "target\conpty.nupkg.zip"
+            $conptyExtract = Join-Path $workspace "target\conpty_extract"
+            Invoke-WebRequest -Uri $conptyUrl -OutFile $conptyZip
+            if (Test-Path $conptyExtract) { Remove-Item -Path $conptyExtract -Recurse -Force }
+            Expand-Archive -Path $conptyZip -DestinationPath $conptyExtract -Force
+            $conptyDll = Join-Path $conptyExtract "runtimes\win-x64\native\conpty.dll"
+            $openConsoleX64 = Join-Path $conptyExtract "build\native\runtimes\x64\OpenConsole.exe"
+          }
+
+          # 1. Assemble Portable directory (uploaded as single-zip GitHub artifact)
+          $portableRoot = Join-Path $workspace "target\portable\Zed-Dev-x86_64"
+          if (Test-Path $portableRoot) { Remove-Item -Path $portableRoot -Recurse -Force }
+          New-Item -Path "$portableRoot\bin" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$portableRoot\tools" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$portableRoot\x64" -ItemType Directory -Force | Out-Null
+
+          Copy-Item -Path (Join-Path $cargoOutDir "zed.exe") -Destination (Join-Path $portableRoot "Zed.exe") -Force
+          Copy-Item -Path (Join-Path $cargoOutDir "cli.exe") -Destination (Join-Path $portableRoot "bin\zed.exe") -Force
+          Copy-Item -Path (Join-Path $workspace "crates\zed\resources\windows\zed.sh") -Destination (Join-Path $portableRoot "bin\zed") -Force
+          Copy-Item -Path (Join-Path $cargoOutDir "auto-update-helper.exe") -Destination (Join-Path $portableRoot "tools\auto_update_helper.exe") -Force
+          Copy-Item -Path $conptyDll -Destination (Join-Path $portableRoot "conpty.dll") -Force
+          Copy-Item -Path $openConsoleX64 -Destination (Join-Path $portableRoot "x64\OpenConsole.exe") -Force
+
+          Write-Host "Portable bundle contents:"
+          Get-ChildItem -Path $portableRoot -Recurse | Format-Table FullName, Length -AutoSize
+
+          # 2. Assemble Inno Setup staging directory and compile Installer EXE
+          $innoDir = Join-Path $workspace "inno\x86_64"
+          if (Test-Path $innoDir) { Remove-Item -Path $innoDir -Recurse -Force }
+          New-Item -Path $innoDir -ItemType Directory -Force | Out-Null
+          Copy-Item -Path (Join-Path $workspace "crates\zed\resources\windows\*") -Destination $innoDir -Recurse -Force
+          New-Item -Path "$innoDir\bin" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$innoDir\tools" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$innoDir\x64" -ItemType Directory -Force | Out-Null
+
+          Copy-Item -Path (Join-Path $cargoOutDir "zed.exe") -Destination (Join-Path $innoDir "Zed.exe") -Force
+          Copy-Item -Path (Join-Path $cargoOutDir "cli.exe") -Destination (Join-Path $innoDir "bin\zed.exe") -Force
+          Copy-Item -Path (Join-Path $innoDir "zed.sh") -Destination (Join-Path $innoDir "bin\zed") -Force
+          Copy-Item -Path (Join-Path $cargoOutDir "auto-update-helper.exe") -Destination (Join-Path $innoDir "tools\auto_update_helper.exe") -Force
+          Copy-Item -Path $conptyDll -Destination (Join-Path $innoDir "conpty.dll") -Force
+          Copy-Item -Path $openConsoleX64 -Destination (Join-Path $innoDir "x64\OpenConsole.exe") -Force
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
+
+          $definitions = @{
+            "AppId"          = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
+            "AppIconName"    = "app-icon-dev"
+            "OutputDir"      = (Join-Path $workspace "target")
+            "AppSetupName"   = "Zed-Dev-Setup-x86_64"
+            "AppName"        = "Zed Dev"
+            "AppDisplayName" = "Zed Dev"
+            "RegValueName"   = "ZedDev"
+            "AppMutex"       = "Zed-Dev-Instance-Mutex"
+            "AppExeName"     = "Zed"
+            "ResourcesDir"   = $innoDir
+            "ShellNameShort" = "&Zed Dev"
+            "AppUserId"      = "ZedIndustries.Zed.Dev"
+            "Version"        = $version
+            "SourceDir"      = $workspace
+          }
+
+          $innoArgs = @((Join-Path $innoDir "zed.iss"))
+          foreach ($key in $definitions.Keys) {
+            $innoArgs += "/d$key=$($definitions[$key])"
+          }
+
+          Write-Host "Running Inno Setup: $iscc $($innoArgs -join ' ')"
+          & $iscc @innoArgs
+
+          $installerExe = Join-Path $workspace "target\Zed-Dev-Setup-x86_64.exe"
+          if (-not (Test-Path $installerExe)) {
+            throw "Expected installer not found at $installerExe"
+          }
+          Write-Host "Created installer: $installerExe ($([math]::Round((Get-Item $installerExe).Length / 1MB, 2)) MB)"
+
+      - name: Upload Windows Installer EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zed-Dev-Installer-Windows-x86_64
+          path: target/Zed-Dev-Setup-x86_64.exe
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Windows Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zed-Dev-Portable-Windows-x86_64
+          path: target/portable
+          retention-days: 14
+          if-no-files-found: error

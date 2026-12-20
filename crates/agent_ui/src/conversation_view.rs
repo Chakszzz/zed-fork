@@ -108,6 +108,7 @@ const TOKEN_THRESHOLD: u64 = 250;
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub(crate) mod elicitation;
+mod acp_output_parser;
 mod message_queue;
 mod subagent_card;
 mod thread_search_bar;
@@ -2128,6 +2129,7 @@ impl ConversationView {
                     });
                     active.update(cx, |active, cx| {
                         active.sync_elicitation_state_for_entry(index, window, cx);
+                        active.auto_expand_streaming_thought(cx);
                         active.sync_editor_mode(cx);
                         active.sync_generating_indicator(cx);
                     });
@@ -13446,6 +13448,13 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_thread_search_includes_expanded_thinking_blocks(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{ "agent": { "thinking_display": "auto" } }"#, cx)
+                    .expect("thinking auto settings");
+            });
+        });
 
         let connection = StubAgentConnection::new();
         connection.set_next_prompt_updates(vec![
@@ -14133,6 +14142,15 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_thread_search_includes_expanded_tool_call_content(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_tool_call_card: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
 
         let tool_call_id = acp_v2::ToolCallId::new("search-tool-content");
         let connection = StubAgentConnection::new();
@@ -14370,6 +14388,515 @@ pub(crate) mod tests {
                 Some(original_editor),
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_new_entry_auto_expands_and_collapses_thinking_block(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{ "agent": { "thinking_display": "auto" } }"#, cx)
+                    .expect("thinking auto settings");
+            });
+        });
+
+        let connection = StubAgentConnection::new();
+        let complete = connection.defer_next_prompt_response();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("think", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                        "Analyzing files".into(),
+                    )),
+                    cx,
+                )
+                .expect("thought chunk should apply");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.entry_view_state
+                    .read(cx)
+                    .thinking_block_state((1, 0), cx),
+                (true, false),
+                "first thought chunk from NewEntry should auto-expand"
+            );
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("after-thought", "Read file")
+                            .kind(acp_v1::ToolKind::Read),
+                    ),
+                    cx,
+                )
+                .expect("tool call should apply");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.entry_view_state
+                    .read(cx)
+                    .thinking_block_state((1, 0), cx),
+                (false, false),
+                "Auto thinking block should collapse when a new ToolCall entry arrives"
+            );
+        });
+
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("prompt response should send");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_execute_tool_call_without_terminal_entity_respects_expand_setting(
+        cx: &mut TestAppContext,
+    ) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        for expand_terminal_card in [true, false] {
+            init_test(cx);
+            cx.update(|cx| {
+                AgentSettings::override_global(
+                    AgentSettings {
+                        expand_terminal_card,
+                        ..AgentSettings::get_global(cx).clone()
+                    },
+                    cx,
+                );
+            });
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::default_response(), cx).await;
+            let thread_view = active_thread(&conversation_view, cx);
+            let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+            let tool_call_id = acp_v2::ToolCallId::new("exec-no-term");
+
+            thread.update(cx, |thread, cx| {
+                thread
+                    .handle_session_update(
+                        acp_v1::SessionUpdate::ToolCall(
+                            acp_v1::ToolCall::new(tool_call_id.0.clone(), "ls -la")
+                                .kind(acp_v1::ToolKind::Execute)
+                                .raw_output(json!("Cargo.toml\nREADME.md")),
+                        ),
+                        cx,
+                    )
+                    .expect("execute tool call should apply");
+            });
+            cx.run_until_parked();
+
+            thread_view.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.entry_view_state
+                        .read(cx)
+                        .is_tool_call_expanded(&tool_call_id),
+                    expand_terminal_card,
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_generic_tool_call_respects_expand_tool_call_card_and_manual_collapse(
+        cx: &mut TestAppContext,
+    ) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        for expand_tool_call_card in [true, false] {
+            init_test(cx);
+            cx.update(|cx| {
+                AgentSettings::override_global(
+                    AgentSettings {
+                        expand_tool_call_card,
+                        ..AgentSettings::get_global(cx).clone()
+                    },
+                    cx,
+                );
+            });
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::default_response(), cx).await;
+            let thread_view = active_thread(&conversation_view, cx);
+            let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+            let tool_call_id = acp_v2::ToolCallId::new("read-tool");
+
+            thread.update(cx, |thread, cx| {
+                thread
+                    .handle_session_update(
+                        acp_v1::SessionUpdate::ToolCall(
+                            acp_v1::ToolCall::new(tool_call_id.0.clone(), "Read Cargo.toml")
+                                .kind(acp_v1::ToolKind::Read)
+                                .content(vec![acp_v1::ToolCallContent::Content(
+                                    acp_v1::Content::new("[workspace]"),
+                                )]),
+                        ),
+                        cx,
+                    )
+                    .expect("read tool call should apply");
+            });
+            cx.run_until_parked();
+
+            thread_view.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.entry_view_state
+                        .read(cx)
+                        .is_tool_call_expanded(&tool_call_id),
+                    expand_tool_call_card,
+                );
+            });
+
+            if expand_tool_call_card {
+                thread_view.update(cx, |view, cx| {
+                    view.entry_view_state.update(cx, |state, _| {
+                        state.collapse_tool_call(&tool_call_id);
+                    });
+                });
+                thread.update(cx, |thread, cx| {
+                    thread
+                        .handle_session_update(
+                            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                                tool_call_id.0.clone(),
+                                acp_v1::ToolCallUpdateFields::new().content(vec![
+                                    acp_v1::ToolCallContent::Content(acp_v1::Content::new(
+                                        "[workspace]\nmembers = []",
+                                    )),
+                                ]),
+                            )),
+                            cx,
+                        )
+                        .expect("read tool call update should apply");
+                });
+                cx.run_until_parked();
+                thread_view.read_with(cx, |view, cx| {
+                    assert!(
+                        !view
+                            .entry_view_state
+                            .read(cx)
+                            .is_tool_call_expanded(&tool_call_id),
+                        "manual collapse should not be overridden by subsequent updates"
+                    );
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_show_raw_output_toggle_switches_between_parsed_ui_and_raw_mode(
+        cx: &mut TestAppContext,
+    ) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_tool_call_card: true,
+                    expand_terminal_card: true,
+                    show_raw_output: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        let mcp_id = acp_v2::ToolCallId::new("mcp-codex");
+        let cmd_id = acp_v2::ToolCallId::new("cmd-json");
+        let search_id = acp_v2::ToolCallId::new("search-json");
+        let dual_id = acp_v2::ToolCallId::new("dual-content-raw");
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(mcp_id.clone())
+                        .title("linear: list_issues")
+                        .kind(acp_v2::ToolKind::Other)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_input(json!({"server": "linear", "tool": "list_issues"}))
+                        .raw_output(json!({
+                            "result": {
+                                "content": [{"type": "text", "text": "ok"}],
+                                "isError": false
+                            },
+                            "error": null
+                        })),
+                    cx,
+                )
+                .expect("mcp tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(cmd_id.clone())
+                        .title("cargo test")
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_input(json!({"command": "cargo test"}))
+                        .raw_output(json!({
+                            "stdout": "all green",
+                            "stderr": "",
+                            "exit_code": 0,
+                            "duration_ms": 42
+                        })),
+                    cx,
+                )
+                .expect("command tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(search_id.clone())
+                        .title("search main")
+                        .kind(acp_v2::ToolKind::Search)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_output(json!({
+                            "matches": [{"path": "src/main.rs", "line": 10, "text": "fn main()"}]
+                        })),
+                    cx,
+                )
+                .expect("search tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(dual_id.clone())
+                        .title("dual tool")
+                        .kind(acp_v2::ToolKind::Read)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec!["summary".into()])
+                        .raw_output(json!({"metadata": {"exit": 0}})),
+                    cx,
+                )
+                .expect("dual tool call");
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(2400.)));
+        cx.run_until_parked();
+
+        // Default UI mode: Raw Input/Output sections hidden, parsed UI components visible.
+        for selector in [
+            "tool-call-raw-input-section-0",
+            "tool-call-raw-output-section-0",
+            "tool-call-raw-input-section-1",
+            "tool-call-raw-output-section-1",
+            "tool-call-raw-input-section-2",
+            "tool-call-raw-output-section-2",
+            "tool-call-raw-input-section-3",
+            "tool-call-raw-output-section-3",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "{selector} should be hidden in parsed UI mode"
+            );
+        }
+        assert!(cx.debug_bounds("acp-parsed-output-mcp-0-0").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-command-1-0").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-matches-2-0").is_some());
+
+        // Toggle entry 0 (MCP card) into Raw mode and verify switch.
+        let mcp_toggle = cx
+            .debug_bounds("toggle-raw-output-0")
+            .expect("toggle button on MCP card");
+        cx.simulate_click(mcp_toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tool-call-raw-input-section-0").is_some());
+        assert!(cx.debug_bounds("tool-call-raw-output-section-0").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-mcp-0-0").is_none());
+
+        // Toggle entry 0 back to Parsed UI mode.
+        let mcp_toggle = cx
+            .debug_bounds("toggle-raw-output-0")
+            .expect("toggle button on MCP card after switch");
+        cx.simulate_click(mcp_toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tool-call-raw-input-section-0").is_none());
+        assert!(cx.debug_bounds("tool-call-raw-output-section-0").is_none());
+        assert!(cx.debug_bounds("acp-parsed-output-mcp-0-0").is_some());
+
+        // Toggle entry 3 (dual content + raw_output) into Raw mode.
+        let dual_toggle = cx
+            .debug_bounds("toggle-raw-output-3")
+            .expect("toggle button on dual card");
+        cx.simulate_click(dual_toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tool-call-raw-output-section-3").is_some());
+
+        // Global setting show_raw_output = true switches non-overridden cards to Raw mode.
+        cx.update(|window, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    show_raw_output: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tool-call-raw-input-section-1").is_some());
+        assert!(cx.debug_bounds("tool-call-raw-output-section-1").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-command-1-0").is_none());
+        assert!(cx.debug_bounds("tool-call-raw-output-section-2").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-matches-2-0").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_acp_rich_protocol_blocks_render_as_ui(cx: &mut TestAppContext) {
+        use agent_client_protocol::v2::schema as acp_v2;
+
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_tool_call_card: true,
+                    expand_terminal_card: true,
+                    show_raw_output: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(acp_v2::ToolCallId::new("embedded-res"))
+                        .title("Embedded resource")
+                        .kind(acp_v2::ToolKind::Read)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![acp_v2::ToolCallContent::Content(Box::new(
+                            acp_v2::Content::new(acp_v2::ContentBlock::Resource(
+                                acp_v2::EmbeddedResource::new(
+                                    acp_v2::EmbeddedResourceResource::TextResourceContents(
+                                        acp_v2::TextResourceContents::new(
+                                            "fn hello() {}",
+                                            "file:///workspace/src/hello.rs",
+                                        )
+                                        .mime_type(Some(acp_v2::MediaType::new("text/x-rust"))),
+                                    ),
+                                ),
+                            )),
+                        ))]),
+                    cx,
+                )
+                .expect("embedded resource tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(acp_v2::ToolCallId::new("res-link"))
+                        .title("Resource link")
+                        .kind(acp_v2::ToolKind::Fetch)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![acp_v2::ToolCallContent::Content(Box::new(
+                            acp_v2::Content::new(acp_v2::ContentBlock::ResourceLink(
+                                acp_v2::ResourceLink::new(
+                                    "acp-spec",
+                                    "https://agentclientprotocol.com/protocol/v1/schema",
+                                )
+                                .title(Some("ACP Schema".to_string()))
+                                .description(Some("Protocol definition".to_string()))
+                                .mime_type(Some(acp_v2::MediaType::new("application/json"))),
+                            )),
+                        ))]),
+                    cx,
+                )
+                .expect("resource link tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(acp_v2::ToolCallId::new("audio-block"))
+                        .title("Audio clip")
+                        .kind(acp_v2::ToolKind::Other)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![acp_v2::ToolCallContent::Content(Box::new(
+                            acp_v2::Content::new(acp_v2::ContentBlock::Audio(
+                                acp_v2::AudioContent::new("YXVkaW8=", "audio/wav"),
+                            )),
+                        ))]),
+                    cx,
+                )
+                .expect("audio tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(acp_v2::ToolCallId::new("diff-text"))
+                        .title("Patch output")
+                        .kind(acp_v2::ToolKind::Other)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![
+                            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new".into(),
+                        ]),
+                    cx,
+                )
+                .expect("unified diff text tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(acp_v2::ToolCallId::new("glob-files"))
+                        .title("Glob")
+                        .kind(acp_v2::ToolKind::Search)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec!["src/main.rs\nsrc/lib.rs\nCargo.toml".into()]),
+                    cx,
+                )
+                .expect("file list tool call");
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(2400.)));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("acp-embedded-resource-0-0").is_some());
+        assert!(cx.debug_bounds("acp-resource-link-1-0").is_some());
+        assert!(cx.debug_bounds("acp-audio-content-2-0").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-diff-3-0").is_some());
+        assert!(cx.debug_bounds("acp-parsed-output-matches-4-0").is_some());
     }
 
     #[gpui::test]

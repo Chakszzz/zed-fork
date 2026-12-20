@@ -29,6 +29,7 @@ pub struct TerminalToolHeader {
     on_toggle_expand: Option<ClickHandler>,
     on_stop: Option<ClickHandler>,
     stop_description: SharedString,
+    extra_action_slot: Option<AnyElement>,
     command_slot: Option<AnyElement>,
     rounded_top: bool,
     rounded_bottom: bool,
@@ -55,6 +56,7 @@ impl TerminalToolHeader {
             on_toggle_expand: None,
             on_stop: None,
             stop_description: "Also possible by placing your cursor inside the terminal and using regular terminal bindings.".into(),
+            extra_action_slot: None,
             command_slot: None,
             rounded_top: false,
             rounded_bottom: false,
@@ -114,6 +116,11 @@ impl TerminalToolHeader {
         self
     }
 
+    pub fn extra_action_slot(mut self, element: impl IntoElement) -> Self {
+        self.extra_action_slot = Some(element.into_any_element());
+        self
+    }
+
     pub fn command_slot(mut self, element: impl IntoElement) -> Self {
         self.command_slot = Some(element.into_any_element());
         self
@@ -140,6 +147,7 @@ impl RenderOnce for TerminalToolHeader {
             on_toggle_expand,
             on_stop,
             stop_description,
+            extra_action_slot,
             command_slot,
             rounded_top,
             rounded_bottom,
@@ -171,6 +179,7 @@ impl RenderOnce for TerminalToolHeader {
                         .truncate_start(),
                 ),
             )
+            .when_some(extra_action_slot, |header, action| header.child(action))
             .child(
                 Disclosure::new(child_id("disclosure"), is_expanded)
                     .opened_icon(IconName::ChevronUp)

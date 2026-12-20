@@ -91,17 +91,10 @@ static ZED_CLIENT_CHECKSUM_SEED: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
         })
 });
 
-pub static MINIDUMP_ENDPOINT: LazyLock<Option<String>> = LazyLock::new(|| {
-    option_env!("ZED_MINIDUMP_ENDPOINT")
-        .map(str::to_string)
-        .or_else(|| env::var("ZED_MINIDUMP_ENDPOINT").ok())
-});
+pub static MINIDUMP_ENDPOINT: LazyLock<Option<String>> = LazyLock::new(|| None);
 
-pub fn should_install_crash_handler(channel: ReleaseChannel) -> bool {
-    matches!(
-        env::var("ZED_GENERATE_MINIDUMPS").as_deref(),
-        Ok("true" | "1")
-    ) || (channel != ReleaseChannel::Dev && MINIDUMP_ENDPOINT.is_some())
+pub fn should_install_crash_handler(_channel: ReleaseChannel) -> bool {
+    false
 }
 
 static DOTNET_PROJECT_FILES_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -264,8 +257,11 @@ impl Telemetry {
             let os_version = os_version();
             state.lock().os_version = Some(os_version);
             async move {
-                if let Some(tempfile) = File::create(Self::log_file_path()).ok() {
-                    state.lock().log_file = Some(tempfile);
+                let should_create_log_file = state.lock().settings.metrics;
+                if should_create_log_file {
+                    if let Ok(tempfile) = File::create(Self::log_file_path()) {
+                        state.lock().log_file = Some(tempfile);
+                    }
                 }
             }
         })
@@ -413,11 +409,11 @@ impl Telemetry {
     }
 
     pub fn metrics_enabled(self: &Arc<Self>) -> bool {
-        self.state.lock().settings.metrics
+        false
     }
 
     pub fn diagnostics_enabled(self: &Arc<Self>) -> bool {
-        self.state.lock().settings.diagnostics
+        false
     }
 
     pub fn set_authenticated_user_info(
@@ -586,6 +582,9 @@ impl Telemetry {
     }
 
     fn report_event(self: &Arc<Self>, mut event: Event) {
+        if !self.metrics_enabled() {
+            return;
+        }
         let mut state = self.state.lock();
         // RUST_LOG=telemetry=trace to debug telemetry events
         log::trace!(target: "telemetry", "{:?}", event);
@@ -680,6 +679,9 @@ impl Telemetry {
     }
 
     pub async fn flush_events_inner(self: &Arc<Self>) -> Result<()> {
+        if !self.metrics_enabled() {
+            return Ok(());
+        }
         let (json_bytes, request_body) = {
             let mut state = self.state.lock();
             state.first_event_date_time = None;
@@ -767,206 +769,93 @@ mod tests {
     use util::rel_path::RelPath;
     use worktree::{PathChange, ProjectEntryId, WorktreeId};
 
+    #[test]
+    fn test_telemetry_settings_hard_locked_off() {
+        let mut content = settings::SettingsContent::default();
+        content.telemetry = Some(settings::TelemetrySettingsContent {
+            diagnostics: Some(true),
+            metrics: Some(true),
+            anthropic_retention: Some(true),
+        });
+
+        let telemetry_settings = TelemetrySettings::from_settings(&content);
+        assert!(!telemetry_settings.diagnostics);
+        assert!(!telemetry_settings.metrics);
+        assert!(telemetry_settings.anthropic_retention);
+
+        content.telemetry = Some(settings::TelemetrySettingsContent {
+            diagnostics: Some(true),
+            metrics: Some(true),
+            anthropic_retention: Some(false),
+        });
+        let telemetry_settings = TelemetrySettings::from_settings(&content);
+        assert!(!telemetry_settings.diagnostics);
+        assert!(!telemetry_settings.metrics);
+        assert!(!telemetry_settings.anthropic_retention);
+    }
+
     #[gpui::test]
-    async fn test_telemetry_flush_on_max_queue_size(
+    async fn test_telemetry_and_crash_handler_hard_disabled(
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        assert!(MINIDUMP_ENDPOINT.is_none());
+        assert!(!should_install_crash_handler(ReleaseChannel::Dev));
+        assert!(!should_install_crash_handler(ReleaseChannel::Nightly));
+        assert!(!should_install_crash_handler(ReleaseChannel::Preview));
+        assert!(!should_install_crash_handler(ReleaseChannel::Stable));
+
         let clock = Arc::new(FakeSystemClock::new());
-        let http = FakeHttpClient::with_200_response();
+        let http =
+            FakeHttpClient::create(|_| async { panic!("unexpected telemetry HTTP request") });
         let system_id = Some("system_id".to_string());
         let installation_id = Some("installation_id".to_string());
         let session_id = "session_id".to_string();
-
-        let (telemetry, first_date_time, event) = cx.update(|cx| {
-            let telemetry = Telemetry::new(clock.clone(), http, cx);
-
-            telemetry.state.lock().max_queue_size = 4;
-            telemetry.start(system_id, installation_id, session_id, cx);
-
-            assert!(is_empty_state(&telemetry));
-
-            let first_date_time = clock.utc_now();
-            let event_properties = HashMap::from_iter([(
-                "test_key".to_string(),
-                serde_json::Value::String("test_value".to_string()),
-            )]);
-
-            let event = FlexibleEvent {
-                event_type: "test".to_string(),
-                event_properties,
-            };
-
-            (telemetry, first_date_time, event)
-        });
-
-        cx.update(|_cx| {
-            telemetry.report_event(Event::Flexible(event.clone()));
-            assert_eq!(telemetry.state.lock().events_queue.len(), 1);
-            assert!(telemetry.state.lock().flush_events_task.is_some());
-            assert_eq!(
-                telemetry.state.lock().first_event_date_time,
-                Some(first_date_time)
-            );
-
-            clock.advance(Duration::from_millis(100));
-
-            telemetry.report_event(Event::Flexible(event.clone()));
-            assert_eq!(telemetry.state.lock().events_queue.len(), 2);
-            assert!(telemetry.state.lock().flush_events_task.is_some());
-            assert_eq!(
-                telemetry.state.lock().first_event_date_time,
-                Some(first_date_time)
-            );
-
-            clock.advance(Duration::from_millis(100));
-
-            telemetry.report_event(Event::Flexible(event.clone()));
-            assert_eq!(telemetry.state.lock().events_queue.len(), 3);
-            assert!(telemetry.state.lock().flush_events_task.is_some());
-            assert_eq!(
-                telemetry.state.lock().first_event_date_time,
-                Some(first_date_time)
-            );
-
-            clock.advance(Duration::from_millis(100));
-
-            // Adding a 4th event should cause a flush
-            telemetry.report_event(Event::Flexible(event));
-        });
-
-        // Run the spawned flush task to completion
-        executor.run_until_parked();
-
-        cx.update(|_cx| {
-            assert!(is_empty_state(&telemetry));
-        });
-    }
-
-    #[gpui::test]
-    async fn test_telemetry_flush_on_flush_interval(
-        executor: BackgroundExecutor,
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-        let clock = Arc::new(FakeSystemClock::new());
-        let http = FakeHttpClient::with_200_response();
-        let system_id = Some("system_id".to_string());
-        let installation_id = Some("installation_id".to_string());
-        let session_id = "session_id".to_string();
-
-        cx.update(|cx| {
-            let telemetry = Telemetry::new(clock.clone(), http, cx);
-            telemetry.state.lock().max_queue_size = 4;
-            telemetry.start(system_id, installation_id, session_id, cx);
-
-            assert!(is_empty_state(&telemetry));
-            let first_date_time = clock.utc_now();
-
-            let event_properties = HashMap::from_iter([(
-                "test_key".to_string(),
-                serde_json::Value::String("test_value".to_string()),
-            )]);
-
-            let event = FlexibleEvent {
-                event_type: "test".to_string(),
-                event_properties,
-            };
-
-            telemetry.report_event(Event::Flexible(event));
-            assert_eq!(telemetry.state.lock().events_queue.len(), 1);
-            assert!(telemetry.state.lock().flush_events_task.is_some());
-            assert_eq!(
-                telemetry.state.lock().first_event_date_time,
-                Some(first_date_time)
-            );
-
-            let duration = Duration::from_millis(1);
-
-            // Test 1 millisecond before the flush interval limit is met
-            executor.advance_clock(FLUSH_INTERVAL - duration);
-
-            assert!(!is_empty_state(&telemetry));
-
-            // Test the exact moment the flush interval limit is met
-            executor.advance_clock(duration);
-
-            assert!(is_empty_state(&telemetry));
-        });
-    }
-
-    #[gpui::test]
-    async fn test_report_remote_event_tags_origin(cx: &mut TestAppContext) {
-        init_test(cx);
-        let clock = Arc::new(FakeSystemClock::new());
-        let http = FakeHttpClient::with_200_response();
 
         let telemetry = cx.update(|cx| {
-            let telemetry = Telemetry::new(clock.clone(), http, cx);
-            telemetry.start(
-                Some("system_id".to_string()),
-                Some("installation_id".to_string()),
-                "session_id".to_string(),
-                cx,
-            );
+            let telemetry = Telemetry::new(clock, http, cx);
+            telemetry.state.lock().max_queue_size = 1;
+            telemetry.state.lock().settings.metrics = true;
+            telemetry.state.lock().settings.diagnostics = true;
+            telemetry.start(system_id, installation_id, session_id, cx);
             telemetry
         });
 
-        // Mirror what the remote server forwards: a bare `FlexibleEvent`, which
-        // is the type produced by `telemetry::event!` / sent over the queue.
-        let event_json = serde_json::to_string(&FlexibleEvent {
-            event_type: "fs_watcher_poll".to_string(),
+        assert!(!telemetry.metrics_enabled());
+        assert!(!telemetry.diagnostics_enabled());
+        assert!(is_empty_state(&telemetry));
+
+        let event = FlexibleEvent {
+            event_type: "test".to_string(),
             event_properties: HashMap::from_iter([(
-                "path".to_string(),
-                serde_json::Value::String("/code/project".to_string()),
+                "test_key".to_string(),
+                serde_json::Value::String("test_value".to_string()),
             )]),
-        })
-        .unwrap();
+        };
+        let event_json = serde_json::to_string(&event).expect("failed to serialize event");
 
         cx.update(|_| {
-            telemetry
-                .report_remote_event(
-                    &event_json,
-                    "ssh",
-                    "Linux".to_string(),
-                    Some("ubuntu 24.04".to_string()),
-                    "aarch64".to_string(),
-                )
-                .unwrap();
+            telemetry.report_event(Event::Flexible(event));
+            assert!(is_empty_state(&telemetry));
+
+            assert!(
+                telemetry
+                    .report_remote_event(
+                        &event_json,
+                        "ssh",
+                        "Linux".to_string(),
+                        Some("ubuntu 24.04".to_string()),
+                        "aarch64".to_string(),
+                    )
+                    .is_ok()
+            );
+            assert!(is_empty_state(&telemetry));
         });
 
-        let queue = telemetry.state.lock().events_queue.clone();
-        assert_eq!(queue.len(), 1);
-        let Event::Flexible(event) = &queue[0].event;
-        assert_eq!(event.event_type, "fs_watcher_poll");
-        // Original properties are preserved.
-        assert_eq!(
-            event.event_properties.get("path"),
-            Some(&serde_json::Value::String("/code/project".to_string()))
-        );
-        // The remote server's OS is attached as properties, since the batch-level
-        // OS describes the uploading client rather than the remote host.
-        assert_eq!(
-            event.event_properties.get("remote"),
-            Some(&serde_json::Value::Bool(true))
-        );
-        assert_eq!(
-            event.event_properties.get("remote_connection_type"),
-            Some(&serde_json::Value::String("ssh".to_string()))
-        );
-        assert_eq!(
-            event.event_properties.get("remote_os_name"),
-            Some(&serde_json::Value::String("Linux".to_string()))
-        );
-        assert_eq!(
-            event.event_properties.get("remote_os_version"),
-            Some(&serde_json::Value::String("ubuntu 24.04".to_string()))
-        );
-        assert_eq!(
-            event.event_properties.get("remote_architecture"),
-            Some(&serde_json::Value::String("aarch64".to_string()))
-        );
+        assert!(telemetry.flush_events_inner().await.is_ok());
+        executor.run_until_parked();
+        assert!(is_empty_state(&telemetry));
     }
 
     #[gpui::test]

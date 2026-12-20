@@ -53,6 +53,11 @@ use url::Url;
 use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyTaskExt as _};
 
+use super::acp_output_parser::{
+    self, ParsedCommandExecution, ParsedDiffLineKind, ParsedErrorOutput, ParsedLinkResult,
+    ParsedMcpResult, ParsedScalar, ParsedSearchMatch, ParsedStructuredNode, ParsedToolOutput,
+    ParsedUnifiedDiff, format_property_key,
+};
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
@@ -344,18 +349,22 @@ fn parse_cat_numbered_markdown_code_block(markdown: &str) -> Option<ParsedCatNum
 }
 
 fn parse_single_fenced_code_block(markdown: &str) -> Option<(&str, &str)> {
-    let first_non_backtick = markdown.find(|character| character != '`')?;
+    let trimmed = markdown.trim_end_matches(['\r', '\n']);
+    let first_non_backtick = trimmed.find(|character| character != '`')?;
     if first_non_backtick < 3 {
         return None;
     }
 
-    let fence = &markdown[..first_non_backtick];
-    let after_opening_fence = &markdown[first_non_backtick..];
+    let fence = &trimmed[..first_non_backtick];
+    let after_opening_fence = &trimmed[first_non_backtick..];
     let tag_end = after_opening_fence.find('\n')?;
     let tag = &after_opening_fence[..tag_end];
     let after_tag = &after_opening_fence[tag_end + 1..];
-    let closing_fence = format!("\n{fence}\n");
+    let closing_fence = format!("\n{fence}");
     let code = after_tag.strip_suffix(&closing_fence)?;
+    if code.lines().any(|line| line.trim_end() == fence) {
+        return None;
+    }
     Some((tag, code))
 }
 
@@ -761,6 +770,7 @@ pub struct ThreadView {
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+    pub tool_call_raw_output_overrides: HashMap<acp_v2::ToolCallId, bool>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     /// Sandbox escalation prompts whose "surprising Unicode" warning the user
@@ -1375,6 +1385,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
+            tool_call_raw_output_overrides: HashMap::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
@@ -1667,6 +1678,20 @@ impl ThreadView {
             }
             ViewEvent::NewTerminal(tool_call_id) => {
                 if AgentSettings::get_global(cx).expand_terminal_card {
+                    self.entry_view_state.update(cx, |state, _cx| {
+                        state.expand_tool_call(tool_call_id.clone());
+                    });
+                }
+            }
+            ViewEvent::NewExecuteOutput(tool_call_id) => {
+                if AgentSettings::get_global(cx).expand_terminal_card {
+                    self.entry_view_state.update(cx, |state, _cx| {
+                        state.expand_tool_call(tool_call_id.clone());
+                    });
+                }
+            }
+            ViewEvent::NewToolOutput(tool_call_id) => {
+                if AgentSettings::get_global(cx).expand_tool_call_card {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
@@ -5449,7 +5474,7 @@ impl ThreadView {
                                             |(content_ix, content)| {
                                                 self.render_output_content_block(
                                                     entry_ix, content_ix, content, None, true,
-                                                    window, cx,
+                                                    false, window, cx,
                                                 )
                                             },
                                         )),
@@ -9186,7 +9211,7 @@ impl ThreadView {
                 .filter(|(_, block)| block.visible_content(cx))
                 .map(|(block_ix, block)| {
                     let content = self.render_output_content_block(
-                        entry_ix, block_ix, block, None, false, window, cx,
+                        entry_ix, block_ix, block, None, false, false, window, cx,
                     );
                     div()
                         .id(("message-content-block", block_ix))
@@ -9211,14 +9236,18 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let header_id = SharedString::from(format!("thinking-block-header-{}", entry_ix));
-        let card_header_id = SharedString::from("inner-card-header");
+        let header_id = SharedString::from(format!("thinking-block-header-{entry_ix}-{chunk_ix}"));
+        let disclosure_id = SharedString::from(format!("thinking-expand-{entry_ix}-{chunk_ix}"));
+        let content_id = SharedString::from(format!("thinking-content-{entry_ix}-{chunk_ix}"));
+        let card_header_id = SharedString::from(format!("inner-card-header-{entry_ix}-{chunk_ix}"));
 
         let key = (entry_ix, chunk_ix);
 
         let entry_view_state = self.entry_view_state.read(cx);
         let (is_open, is_constrained) = entry_view_state.thinking_block_state(key, cx);
         let should_auto_scroll = entry_view_state.is_auto_expanded_thinking_block(key);
+        let is_streaming =
+            should_auto_scroll && self.thread.read(cx).status() == ThreadStatus::Generating;
         let scroll_handle = entry_view_state
             .entry(entry_ix)
             .and_then(|entry| entry.scroll_handle_for_assistant_message_chunk(chunk_ix));
@@ -9232,7 +9261,7 @@ impl ThreadView {
         let panel_bg = cx.theme().colors().panel_background;
 
         v_flex()
-            .id(("thinking-block", chunk_ix))
+            .id(("thinking-block", entry_ix * 1024 + chunk_ix))
             .gap_1()
             .child(
                 h_flex()
@@ -9240,31 +9269,39 @@ impl ThreadView {
                     .group(&card_header_id)
                     .relative()
                     .w_full()
-                    .pr_1()
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.5)))
                     .justify_between()
                     .child(
                         h_flex()
                             .h(window.line_height() - px(2.))
                             .gap_1p5()
                             .overflow_hidden()
-                            .child(
+                            .child(if is_streaming {
+                                SpinnerLabel::new()
+                                    .size(LabelSize::Small)
+                                    .into_any_element()
+                            } else {
                                 Icon::new(IconName::ToolThink)
                                     .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
+                                    .color(Color::Muted)
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_size(self.tool_name_font_size())
                                     .text_color(cx.theme().colors().text_muted)
-                                    .child("Thinking"),
+                                    .child(if is_streaming { "Thinking…" } else { "Thought" }),
                             ),
                     )
                     .child(
-                        Disclosure::new(("expand", entry_ix), is_open)
+                        Disclosure::new(disclosure_id, is_open)
                             .opened_icon(IconName::ChevronUp)
                             .closed_icon(IconName::ChevronDown)
-                            .visible_on_hover(&card_header_id)
                             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
                                 this.toggle_thinking_block_expansion(key, window, cx);
                             })),
                     )
@@ -9281,16 +9318,16 @@ impl ThreadView {
                         .when(is_constrained, |this| this.relative())
                         .child(
                             div()
-                                .id(("thinking-content", chunk_ix))
+                                .id(content_id)
                                 .ml_1p5()
                                 .pl_3p5()
                                 .border_l_1()
                                 .border_color(self.tool_card_border_color(cx))
-                                .when(is_constrained, |this| this.max_h_64())
+                                .when(is_constrained, |this| this.max_h_64().overflow_y_scroll())
+                                .when(!is_constrained, |this| this.overflow_hidden())
                                 .when_some(scroll_handle, |this, scroll_handle| {
                                     this.track_scroll(&scroll_handle)
                                 })
-                                .overflow_hidden()
                                 .child(
                                     self.render_message_content(
                                         entry_ix, chunk_ix, chunk, window, cx,
@@ -9298,11 +9335,19 @@ impl ThreadView {
                                 ),
                         )
                         .when(is_constrained, |this| {
-                            this.child(div().absolute().inset_0().size_full().bg(linear_gradient(
-                                180.,
-                                linear_color_stop(panel_bg.opacity(0.8), 0.),
-                                linear_color_stop(panel_bg.opacity(0.), 0.1),
-                            )))
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h_4()
+                                    .bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(panel_bg.opacity(0.8), 0.),
+                                        linear_color_stop(panel_bg.opacity(0.), 1.),
+                                    )),
+                            )
                         }),
                 )
             })
@@ -9853,8 +9898,14 @@ impl ThreadView {
             .entry(entry_ix)
             .and_then(|entry| entry.terminal(terminal));
 
+        let show_raw_output = self.is_raw_output_mode(&tool_call.id, cx);
+        let has_raw_payload =
+            tool_call.raw_input_markdown.is_some() || tool_call.raw_output_markdown.is_some();
+
         let is_standalone = layout == ToolCallLayout::Standalone;
-        let has_content_below = (is_expanded && terminal_view.is_some()) || needs_confirmation;
+        let has_content_below = (is_expanded && terminal_view.is_some())
+            || (is_expanded && show_raw_output && has_raw_payload)
+            || needs_confirmation;
 
         let header = TerminalToolHeader::new(
             terminal.entity_id().to_string(),
@@ -9865,6 +9916,14 @@ impl ThreadView {
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
         .elapsed(time_elapsed)
         .running(!command_finished && !needs_confirmation)
+        .when(has_raw_payload, |header| {
+            header.extra_action_slot(self.render_raw_output_toggle_button(
+                entry_ix,
+                tool_call.id.clone(),
+                show_raw_output,
+                cx,
+            ))
+        })
         .on_toggle_expand(cx.listener({
             let id = tool_call.id.clone();
             move |this, _event, window, cx| {
@@ -9939,6 +9998,9 @@ impl ThreadView {
                 )
         });
 
+        let raw_payload_content = (is_expanded && show_raw_output && has_raw_payload)
+            .then(|| self.render_raw_payload_sections(entry_ix, tool_call, window, cx));
+
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.my_1p5()
@@ -9961,10 +10023,13 @@ impl ThreadView {
                             .max_h_40()
                             .overflow_y_scroll()
                             .child(header)
-                            .children(terminal_content),
+                            .children(terminal_content)
+                            .children(raw_payload_content),
                     )
                 } else {
-                    this.child(header).children(terminal_content)
+                    this.child(header)
+                        .children(terminal_content)
+                        .children(raw_payload_content)
                 }
             })
             .when_some(permission_request, |this, request| {
@@ -10132,6 +10197,135 @@ impl ThreadView {
             })
     }
 
+    fn is_raw_output_mode(&self, tool_call_id: &acp_v2::ToolCallId, cx: &App) -> bool {
+        self.tool_call_raw_output_overrides
+            .get(tool_call_id)
+            .copied()
+            .unwrap_or_else(|| AgentSettings::get_global(cx).show_raw_output)
+    }
+
+    fn render_raw_output_toggle_button(
+        &self,
+        entry_ix: usize,
+        tool_call_id: acp_v2::ToolCallId,
+        show_raw_output: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .debug_selector(move || format!("toggle-raw-output-{entry_ix}"))
+            .child(
+                IconButton::new(("toggle-raw-output", entry_ix), IconName::Json)
+                    .icon_size(IconSize::XSmall)
+                    .toggle_state(show_raw_output)
+                    .selected_icon_color(Color::Accent)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(if show_raw_output {
+                        "Show Parsed UI"
+                    } else {
+                        "Show Raw Output"
+                    }))
+                    .on_click(cx.listener(
+                        move |this: &mut Self, _, window, cx: &mut Context<Self>| {
+                            cx.stop_propagation();
+                            this.tool_call_raw_output_overrides
+                                .insert(tool_call_id.clone(), !show_raw_output);
+                            this.entry_view_state.update(cx, |state, _cx| {
+                                state.expand_tool_call(tool_call_id.clone());
+                            });
+                            this.materialize_tool_call_views(entry_ix, window, cx);
+                            this.refresh_thread_search(window, cx);
+                            cx.notify();
+                        },
+                    )),
+            )
+    }
+
+    fn render_raw_payload_sections(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let input_output_header = |label: SharedString| {
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .buffer_font(cx)
+        };
+
+        v_flex()
+            .w_full()
+            .when_some(tool_call.raw_input_markdown.clone(), |this, input| {
+                let raw_text = input.read(cx).source().to_string();
+                this.child(
+                    v_flex()
+                        .debug_selector(move || format!("tool-call-raw-input-section-{entry_ix}"))
+                        .p_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(self.tool_card_border_color(cx))
+                        .bg(cx.theme().colors().surface_background.opacity(0.45))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(input_output_header("Raw Input".into()))
+                                .child(
+                                    CopyButton::new(("copy-raw-input", entry_ix), raw_text)
+                                        .tooltip_label("Copy Raw Input"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("tool-call-raw-input-markdown", entry_ix))
+                                .max_h(rems(16.))
+                                .overflow_y_scroll()
+                                .child(self.render_markdown(
+                                    input,
+                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                    cx,
+                                )),
+                        ),
+                )
+            })
+            .when_some(tool_call.raw_output_markdown.clone(), |this, output| {
+                let raw_text = output.read(cx).source().to_string();
+                this.child(
+                    v_flex()
+                        .debug_selector(move || format!("tool-call-raw-output-section-{entry_ix}"))
+                        .p_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(self.tool_card_border_color(cx))
+                        .bg(cx.theme().colors().surface_background.opacity(0.45))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(input_output_header("Raw Output".into()))
+                                .child(
+                                    CopyButton::new(("copy-raw-output", entry_ix), raw_text)
+                                        .tooltip_label("Copy Raw Output"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("tool-call-raw-output-markdown", entry_ix))
+                                .max_h(rems(24.))
+                                .overflow_y_scroll()
+                                .child(self.render_markdown(
+                                    output,
+                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                    cx,
+                                )),
+                        ),
+                )
+            })
+    }
+
     fn render_tool_call(
         &self,
         active_session_id: &acp_v2::SessionId,
@@ -10185,14 +10379,31 @@ impl ThreadView {
             })
             .unwrap_or((false, focus_handle.clone()));
 
-        let use_card_layout = needs_confirmation || is_edit || is_terminal_tool;
-
+        let is_in_progress = matches!(
+            tool_call.status(),
+            ToolCallStatus::Pending | ToolCallStatus::InProgress
+        );
         let has_image_content = tool_call.content().iter().any(|c| c.image().is_some());
 
-        let should_show_raw_input = !is_terminal_tool && !is_edit && !has_image_content;
+        let show_raw_output = self.is_raw_output_mode(&tool_call.id, cx);
+        let has_raw_payload = tool_call.raw_input_markdown.is_some()
+            || tool_call.raw_output_markdown.is_some()
+            || tool_call.raw_output.is_some();
+        let can_toggle_raw_output = has_raw_payload || !tool_call.content().is_empty();
 
-        let has_content = !tool_call.content().is_empty()
-            || (should_show_raw_input && tool_call.raw_input.is_some());
+        let should_show_confirmation_raw_input =
+            !is_terminal_tool && !is_edit && !has_image_content;
+        let has_confirmation_raw_input =
+            should_show_confirmation_raw_input && tool_call.raw_input_markdown.is_some();
+        let show_raw_input_section = show_raw_output && tool_call.raw_input_markdown.is_some();
+        let has_output_content = !tool_call.content().is_empty() || tool_call.raw_output.is_some();
+
+        let has_content = has_output_content || show_raw_input_section;
+        let use_card_layout = needs_confirmation
+            || is_edit
+            || is_terminal_tool
+            || has_content
+            || !tool_call.locations.is_empty();
 
         let is_collapsible = has_content && !needs_confirmation;
         let is_open = self
@@ -10225,6 +10436,7 @@ impl ThreadView {
                                         use_card_layout,
                                         failed_or_canceled,
                                         focus_handle,
+                                        !show_raw_output,
                                         window,
                                         cx,
                                     ))
@@ -10251,7 +10463,7 @@ impl ThreadView {
                                 )
                             },
                         )
-                        .when(should_show_raw_input, |this| {
+                        .when(has_confirmation_raw_input, |this| {
                             let is_raw_input_expanded =
                                 self.expanded_tool_call_raw_inputs.contains(&tool_call.id);
 
@@ -10323,9 +10535,7 @@ impl ThreadView {
                     confirmation_content.into_any()
                 }
                 ToolCallStatus::Pending | ToolCallStatus::InProgress
-                    if is_edit
-                        && tool_call.content().is_empty()
-                        && self.as_native_connection(cx).is_some() =>
+                    if is_edit && tool_call.content().is_empty() && !show_raw_output =>
                 {
                     self.render_diff_loading(cx)
                 }
@@ -10334,52 +10544,104 @@ impl ThreadView {
                 | ToolCallStatus::Paused
                 | ToolCallStatus::Completed
                 | ToolCallStatus::Failed
-                | ToolCallStatus::Canceled => v_flex()
-                    .when(should_show_raw_input, |this| {
-                        this.mt_1p5().w_full().child(
-                            v_flex()
-                                .ml(rems(0.4))
-                                .px_3p5()
-                                .pb_1()
-                                .gap_1()
-                                .border_l_1()
-                                .border_color(self.tool_card_border_color(cx))
-                                .child(input_output_header("Raw Input:".into()))
-                                .children(tool_call.raw_input_markdown.clone().map(|input| {
-                                    div().id(("tool-call-raw-input-markdown", entry_ix)).child(
-                                        self.render_markdown(
-                                            input,
-                                            MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                            cx,
-                                        ),
+                | ToolCallStatus::Canceled => {
+                    let body = if show_raw_output {
+                        self.render_raw_payload_sections(entry_ix, tool_call, window, cx)
+                            .when(
+                                tool_call.raw_output_markdown.is_none()
+                                    && !tool_call.content().is_empty(),
+                                |this| {
+                                    this.child(
+                                        v_flex()
+                                            .debug_selector(move || {
+                                                format!("tool-call-raw-content-section-{entry_ix}")
+                                            })
+                                            .w_full()
+                                            .border_t_1()
+                                            .border_color(self.tool_card_border_color(cx))
+                                            .bg(cx.theme().colors().surface_background.opacity(0.45))
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .pt_2()
+                                                    .child(input_output_header(
+                                                        "Raw Content".into(),
+                                                    )),
+                                            )
+                                            .children(tool_call.content().iter().enumerate().map(
+                                                |(content_ix, content)| {
+                                                    let output_id = SharedString::from(format!(
+                                                        "tool-call-output-{entry_ix}-{content_ix}"
+                                                    ));
+                                                    div()
+                                                        .id(output_id.clone())
+                                                        .debug_selector(move || {
+                                                            output_id.to_string()
+                                                        })
+                                                        .child(self.render_tool_call_content(
+                                                            active_session_id,
+                                                            entry_ix,
+                                                            content,
+                                                            content_ix,
+                                                            tool_call,
+                                                            use_card_layout,
+                                                            failed_or_canceled,
+                                                            focus_handle,
+                                                            false,
+                                                            window,
+                                                            cx,
+                                                        ))
+                                                },
+                                            )),
                                     )
-                                }))
-                                .child(input_output_header("Output:".into())),
+                                },
+                            )
+                    } else if let Some(parsed) = (!tool_call.has_structured_content())
+                        .then(|| {
+                            tool_call
+                                .raw_output
+                                .as_ref()
+                                .and_then(acp_output_parser::parse_raw_output)
+                        })
+                        .flatten()
+                    {
+                        v_flex().w_full().child(self.render_parsed_tool_output(
+                            entry_ix,
+                            0,
+                            &parsed,
+                            use_card_layout,
+                            window,
+                            cx,
+                        ))
+                    } else {
+                        v_flex().w_full().children(
+                            tool_call.content().iter().enumerate().map(
+                                |(content_ix, content)| {
+                                    let output_id = SharedString::from(format!(
+                                        "tool-call-output-{entry_ix}-{content_ix}"
+                                    ));
+                                    div()
+                                        .id(output_id.clone())
+                                        .debug_selector(move || output_id.to_string())
+                                        .child(self.render_tool_call_content(
+                                            active_session_id,
+                                            entry_ix,
+                                            content,
+                                            content_ix,
+                                            tool_call,
+                                            use_card_layout,
+                                            failed_or_canceled,
+                                            focus_handle,
+                                            true,
+                                            window,
+                                            cx,
+                                        ))
+                                },
+                            ),
                         )
-                    })
-                    .children(tool_call.content().iter().enumerate().map(
-                        |(content_ix, content)| {
-                            let output_id = SharedString::from(format!(
-                                "tool-call-output-{entry_ix}-{content_ix}"
-                            ));
-                            div()
-                                .id(output_id.clone())
-                                .debug_selector(move || output_id.to_string())
-                                .child(self.render_tool_call_content(
-                                    active_session_id,
-                                    entry_ix,
-                                    content,
-                                    content_ix,
-                                    tool_call,
-                                    use_card_layout,
-                                    failed_or_canceled,
-                                    focus_handle,
-                                    window,
-                                    cx,
-                                ))
-                        },
-                    ))
-                    .when(!use_card_layout, |this| {
+                    };
+
+                    body.when(!use_card_layout, |this| {
                         let button_id =
                             SharedString::from(format!("tool_output-collapse-{:?}", tool_call.id));
                         let tool_call_id = tool_call.id.clone();
@@ -10411,7 +10673,8 @@ impl ThreadView {
                                 ),
                         )
                     })
-                    .into_any(),
+                    .into_any()
+                }
                 ToolCallStatus::Rejected => Empty.into_any(),
             }
             .into()
@@ -10439,10 +10702,141 @@ impl ThreadView {
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
+                    let execute_header_id =
+                        SharedString::from(format!("execute-tool-header-{entry_ix}"));
                     this.child(
+                        h_flex()
+                            .id(execute_header_id)
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .gap_1p5()
+                            .justify_between()
+                            .rounded_t(rems_from_px(5_f32))
+                            .bg(self.tool_card_header_bg(cx))
+                            .when(is_collapsible, |this| {
+                                let id = tool_call.id.clone();
+                                this.cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.5)))
+                                    .on_click(cx.listener(
+                                        move |this: &mut Self, _, window, cx: &mut Context<Self>| {
+                                            this.entry_view_state.update(cx, |state, _cx| {
+                                                state.toggle_tool_call_expansion(&id);
+                                            });
+                                            this.materialize_tool_call_views(entry_ix, window, cx);
+                                            this.refresh_thread_search(window, cx);
+                                            cx.notify();
+                                        },
+                                    ))
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(IconName::ToolTerminal)
+                                            .size(IconSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Label::new("Run Command")
+                                            .buffer_font(cx)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .when(is_in_progress && !needs_confirmation, |this| {
+                                        this.child(SpinnerLabel::new().size(LabelSize::Small))
+                                    })
+                                    .when(failed_or_canceled, |this| {
+                                        this.child(
+                                            Icon::new(IconName::Close)
+                                                .color(Color::Error)
+                                                .size(IconSize::Small),
+                                        )
+                                    })
+                                    .when(
+                                        tool_call.status() == ToolCallStatus::Paused,
+                                        |this| {
+                                            this.child(
+                                                div()
+                                                    .id(("paused-execute-tool-call", entry_ix))
+                                                    .tooltip(Tooltip::text("Paused"))
+                                                    .child(
+                                                        Icon::new(IconName::DebugPause)
+                                                            .color(Color::Muted)
+                                                            .size(IconSize::Small),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    .when(tool_call.can_cancel(), |this| {
+                                        let tool_call_id = tool_call.id.clone();
+                                        this.child(
+                                            IconButton::new(
+                                                ("stop-execute-tool-call", entry_ix),
+                                                IconName::Stop,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .icon_color(Color::Error)
+                                            .tooltip(Tooltip::text("Stop Tool Call"))
+                                            .on_click(cx.listener(
+                                                move |this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cancel_tool_call(
+                                                        tool_call_id.clone(),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .when(can_toggle_raw_output, |this| {
+                                        this.child(self.render_raw_output_toggle_button(
+                                            entry_ix,
+                                            tool_call.id.clone(),
+                                            show_raw_output,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(is_collapsible, |this| {
+                                        let id = tool_call.id.clone();
+                                        this.child(
+                                            Disclosure::new(
+                                                ("expand-execute-output", entry_ix),
+                                                is_open,
+                                            )
+                                            .opened_icon(IconName::ChevronUp)
+                                            .closed_icon(IconName::ChevronDown)
+                                            .on_click(cx.listener(
+                                                move |this: &mut Self,
+                                                      _,
+                                                      window,
+                                                      cx: &mut Context<Self>| {
+                                                    cx.stop_propagation();
+                                                    this.entry_view_state.update(
+                                                        cx,
+                                                        |state, _cx| {
+                                                            state.toggle_tool_call_expansion(&id);
+                                                        },
+                                                    );
+                                                    this.materialize_tool_call_views(
+                                                        entry_ix, window, cx,
+                                                    );
+                                                    this.refresh_thread_search(window, cx);
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
                         self.render_collapsible_command(
                             card_header_id.clone(),
-                            true,
+                            false,
                             tool_call.label.clone(),
                             window,
                             cx,
@@ -10452,6 +10846,7 @@ impl ThreadView {
                 } else {
                     this.child(
                         h_flex()
+                            .id(card_header_id.clone())
                             .group(&card_header_id)
                             .relative()
                             .w_full()
@@ -10460,6 +10855,21 @@ impl ThreadView {
                                 this.p_0p5()
                                     .rounded_t(rems_from_px(5_f32))
                                     .bg(self.tool_card_header_bg(cx))
+                            })
+                            .when(is_collapsible && !has_location, |this| {
+                                let id = tool_call.id.clone();
+                                this.cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.5)))
+                                    .on_click(cx.listener(
+                                        move |this: &mut Self, _, window, cx: &mut Context<Self>| {
+                                            this.entry_view_state.update(cx, |state, _cx| {
+                                                state.toggle_tool_call_expansion(&id);
+                                            });
+                                            this.materialize_tool_call_views(entry_ix, window, cx);
+                                            this.refresh_thread_search(window, cx);
+                                            cx.notify();
+                                        },
+                                    ))
                             })
                             .child(self.render_tool_call_label(
                                 entry_ix,
@@ -10473,7 +10883,16 @@ impl ThreadView {
                             ))
                             .child(
                                 h_flex()
-                                    .when(is_collapsible || failed_or_canceled, |this| {
+                                    .when(is_in_progress && !needs_confirmation, |this| {
+                                        this.child(
+                                            div()
+                                                .pr_1()
+                                                .child(SpinnerLabel::new().size(LabelSize::Small)),
+                                        )
+                                    })
+                                    .when(
+                                        is_collapsible || failed_or_canceled || can_toggle_raw_output,
+                                        |this| {
                                         let diff_for_discard = if has_diff_changes
                                             && is_cancelled_edit
                                         {
@@ -10486,6 +10905,16 @@ impl ThreadView {
                                             h_flex()
                                                 .pr_0p5()
                                                 .gap_1()
+                                                .when(can_toggle_raw_output, |this| {
+                                                    this.child(
+                                                        self.render_raw_output_toggle_button(
+                                                            entry_ix,
+                                                            tool_call.id.clone(),
+                                                            show_raw_output,
+                                                            cx,
+                                                        ),
+                                                    )
+                                                })
                                                 .when(is_collapsible, |this| {
                                                     this.child(
                                                         Disclosure::new(
@@ -10494,13 +10923,13 @@ impl ThreadView {
                                                         )
                                                         .opened_icon(IconName::ChevronUp)
                                                         .closed_icon(IconName::ChevronDown)
-                                                        .visible_on_hover(&card_header_id)
                                                         .on_click(cx.listener({
                                                             let id = tool_call.id.clone();
                                                             move |this: &mut Self,
                                                                   _,
                                                                   window,
                                                                   cx: &mut Context<Self>| {
+                                                                cx.stop_propagation();
                                                                 this.entry_view_state.update(
                                                                     cx,
                                                                     |state, _cx| {
@@ -10566,6 +10995,7 @@ impl ThreadView {
                                                                 let tool_call_id =
                                                                     tool_call_id.clone();
                                                                 move |this, _, _window, cx| {
+                                                                    cx.stop_propagation();
                                                                     diff.update(cx, |diff, cx| {
                                                                         diff.discard_partial_edit(cx)
                                                                     });
@@ -10609,6 +11039,7 @@ impl ThreadView {
                                             .tooltip(Tooltip::text("Stop Tool Call"))
                                             .on_click(cx.listener(
                                                 move |this, _, _window, cx| {
+                                                    cx.stop_propagation();
                                                     this.cancel_tool_call(
                                                         tool_call_id.clone(),
                                                         cx,
@@ -10627,6 +11058,7 @@ impl ThreadView {
                                                         .map(|s| s.size(rems_from_px(12_f32))),
                                                 )
                                                 .on_click(|_, window, cx| {
+                                                    cx.stop_propagation();
                                                     window.dispatch_action(
                                                         Box::new(OpenExcerpts),
                                                         cx,
@@ -10639,6 +11071,7 @@ impl ThreadView {
                     )
                 }
             })
+            .children(self.render_tool_call_locations(entry_ix, tool_call, is_terminal_tool, cx))
             .children(tool_output_display);
 
         v_flex()
@@ -10657,16 +11090,7 @@ impl ThreadView {
                     this.my_1()
                 }
             })
-            .when(layout == ToolCallLayout::Standalone, |this| {
-                this.map(|this| {
-                    if has_location && !use_card_layout {
-                        this.ml_4()
-                    } else {
-                        this.ml_5()
-                    }
-                })
-                .mr_5()
-            })
+            .when(layout == ToolCallLayout::Standalone, |this| this.mx_5())
             .map(|this| {
                 if layout == ToolCallLayout::Floating {
                     this.child(
@@ -10682,6 +11106,96 @@ impl ThreadView {
             })
             .children(permission_buttons)
             .children(generic_permissions)
+    }
+
+    fn render_tool_call_locations(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        is_terminal_tool: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let should_show = tool_call.locations.len() > 1
+            || (is_terminal_tool && !tool_call.locations.is_empty());
+        if !should_show {
+            return None;
+        }
+
+        let project = self.project.upgrade();
+        let chips = tool_call
+            .locations
+            .iter()
+            .enumerate()
+            .map(|(location_ix, location)| {
+                let full_path = location.path.display().to_string();
+                let relative_path = project
+                    .as_ref()
+                    .and_then(|project| {
+                        let project_path = project
+                            .read(cx)
+                            .project_path_for_absolute_path(&location.path, cx)?;
+                        let worktree = project
+                            .read(cx)
+                            .worktree_for_id(project_path.worktree_id, cx)?;
+                        Some(
+                            worktree
+                                .read(cx)
+                                .full_path(&project_path.path)
+                                .to_string_lossy()
+                                .to_string(),
+                        )
+                    })
+                    .unwrap_or_else(|| full_path.clone());
+                let label: SharedString = match location.line {
+                    Some(line) => format!("{relative_path}:{line}").into(),
+                    None => relative_path.into(),
+                };
+                let tooltip_path: SharedString = match location.line {
+                    Some(line) => format!("{full_path}:{line}").into(),
+                    None => full_path.into(),
+                };
+                let icon = FileIcons::get_icon(&location.path, cx)
+                    .map(|from_path| {
+                        Icon::from_path(from_path)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted)
+                    })
+                    .unwrap_or_else(|| {
+                        Icon::new(IconName::File)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted)
+                    });
+
+                Button::new(
+                    SharedString::from(format!("tool-call-location-{entry_ix}-{location_ix}")),
+                    label,
+                )
+                .style(ButtonStyle::Subtle)
+                .label_size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .start_icon(icon)
+                .truncate(true)
+                .tooltip(move |_, cx| {
+                    Tooltip::with_meta("Go to File", None, tooltip_path.clone(), cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_tool_call_location(entry_ix, location_ix, window, cx);
+                }))
+            });
+
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(self.tool_card_border_color(cx))
+                .bg(self.tool_card_header_bg(cx).opacity(0.6))
+                .children(chips)
+                .into_any_element(),
+        )
     }
 
     /// A small "Learn more" link to the sandboxing docs, deep-linked to
@@ -12119,6 +12633,7 @@ impl ThreadView {
         card_layout: bool,
         has_failed: bool,
         focus_handle: &FocusHandle,
+        parse_as_ui: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -12129,6 +12644,7 @@ impl ThreadView {
                 context_ix,
                 tool_call,
                 card_layout,
+                parse_as_ui,
                 window,
                 cx,
             ),
@@ -12138,6 +12654,7 @@ impl ThreadView {
                 block.as_view(),
                 Some(tool_call),
                 card_layout,
+                parse_as_ui,
                 window,
                 cx,
             ),
@@ -12212,6 +12729,7 @@ impl ThreadView {
                             context_ix,
                             tool_call,
                             card_layout,
+                            parse_as_ui,
                             window,
                             cx,
                         ))
@@ -12227,6 +12745,7 @@ impl ThreadView {
                 context_ix,
                 tool_call,
                 card_layout,
+                parse_as_ui,
                 window,
                 cx,
             ),
@@ -12292,10 +12811,33 @@ impl ThreadView {
         content: acp_thread::ContentBlockView<'_>,
         tool_call: Option<&ToolCall>,
         card_layout: bool,
+        parse_as_ui: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if let Some(markdown) = content.markdown() {
+        if let Some(audio) = content.audio() {
+            self.render_audio_content_chip(entry_ix, context_ix, audio, card_layout, cx)
+        } else if let Some((resource, resource_markdown)) = content.embedded_resource() {
+            if tool_call.is_some() || resource_markdown.is_some() {
+                self.render_embedded_resource_output(
+                    entry_ix,
+                    context_ix,
+                    resource,
+                    resource_markdown.cloned(),
+                    card_layout,
+                    parse_as_ui,
+                    window,
+                    cx,
+                )
+            } else {
+                self.render_embedded_resource_label(resource)
+            }
+        } else if let Some(resource_link) = content.resource_link() {
+            self.render_resource_link(entry_ix, context_ix, resource_link, card_layout, cx)
+        } else if let Some((image, _)) = content.image() {
+            let location = tool_call.and_then(|tool_call| tool_call.locations.first().cloned());
+            self.render_image_output(entry_ix, image.clone(), location, card_layout, cx)
+        } else if let Some(markdown) = content.markdown() {
             if let Some(tool_call) = tool_call {
                 self.render_markdown_output(
                     markdown.clone(),
@@ -12303,6 +12845,7 @@ impl ThreadView {
                     context_ix,
                     tool_call,
                     card_layout,
+                    parse_as_ui,
                     window,
                     cx,
                 )
@@ -12314,31 +12857,25 @@ impl ThreadView {
                 )
                 .into_any()
             }
-        } else if let Some((resource, _)) = content.embedded_resource() {
-            if tool_call.is_some() {
-                self.render_embedded_resource_output(resource, context_ix, card_layout, cx)
-            } else {
-                self.render_embedded_resource_label(resource)
-            }
-        } else if let Some(resource_link) = content.resource_link() {
-            self.render_resource_link(resource_link, cx)
-        } else if let Some((image, _)) = content.image() {
-            let location = tool_call.and_then(|tool_call| tool_call.locations.first().cloned());
-            self.render_image_output(entry_ix, image.clone(), location, card_layout, cx)
         } else {
             Empty.into_any_element()
         }
     }
 
-    fn render_embedded_resource_output(
+    fn render_audio_content_chip(
         &self,
-        resource: &acp_v2::EmbeddedResource,
+        entry_ix: usize,
         context_ix: usize,
+        audio: &acp_v2::AudioContent,
         card_layout: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        v_flex()
-            .gap_1()
+        let selector = format!("acp-audio-content-{entry_ix}-{context_ix}");
+        let approx_bytes = ((audio.data.len() as u64).saturating_mul(3)) / 4;
+        let mime_type = audio.mime_type.0.to_string();
+
+        div()
+            .debug_selector(move || selector.clone())
             .map(|this| {
                 if card_layout {
                     this.p_2().when(context_ix > 0, |this| {
@@ -12352,7 +12889,232 @@ impl ThreadView {
                         .border_color(self.tool_card_border_color(cx))
                 }
             })
-            .child(self.render_embedded_resource_label(resource))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .bg(cx.theme().colors().surface_background.opacity(0.35))
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::AudioOn)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new("Audio attachment")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Default),
+                    )
+                    .when(!mime_type.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().colors().element_background)
+                                .child(
+                                    Label::new(mime_type)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .buffer_font(cx),
+                                ),
+                        )
+                    })
+                    .when(approx_bytes > 0, |this| {
+                        this.child(
+                            Label::new(format_file_size(approx_bytes, true))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_embedded_resource_output(
+        &self,
+        entry_ix: usize,
+        context_ix: usize,
+        resource: &acp_v2::EmbeddedResource,
+        resource_markdown: Option<Entity<Markdown>>,
+        card_layout: bool,
+        parse_as_ui: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-embedded-resource-{entry_ix}-{context_ix}");
+        let (uri, mime_type, text_preview, blob_size) = match &resource.resource {
+            acp_v2::EmbeddedResourceResource::TextResourceContents(text) => (
+                text.uri.as_str(),
+                text.mime_type.as_ref().map(|mime| mime.0.to_string()),
+                (!text.text.is_empty()).then(|| text.text.clone()),
+                None,
+            ),
+            acp_v2::EmbeddedResourceResource::BlobResourceContents(blob) => (
+                blob.uri.as_str(),
+                blob.mime_type.as_ref().map(|mime| mime.0.to_string()),
+                None,
+                Some(((blob.blob.len() as u64).saturating_mul(3)) / 4),
+            ),
+            _ => ("", None, None, None),
+        };
+        let uri_owned: SharedString = uri.to_string().into();
+        let copy_text = text_preview.clone();
+        let copy_id = SharedString::from(format!("copy-embedded-resource-{entry_ix}-{context_ix}"));
+        let scroll_id =
+            SharedString::from(format!("embedded-resource-scroll-{entry_ix}-{context_ix}"));
+        let header_icon = if blob_size.is_some() {
+            IconName::Paperclip
+        } else {
+            IconName::FileGeneric
+        };
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .gap_1p5()
+            .map(|this| {
+                if card_layout {
+                    this.p_2().when(context_ix > 0, |this| {
+                        this.border_t_1()
+                            .border_color(self.tool_card_border_color(cx))
+                    })
+                } else {
+                    this.ml(rems(0.4))
+                        .px_3p5()
+                        .border_l_1()
+                        .border_color(self.tool_card_border_color(cx))
+                }
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .bg(cx.theme().colors().surface_background.opacity(0.35))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .when(text_preview.is_some() || blob_size.is_some(), |this| {
+                                this.border_b_1()
+                                    .border_color(self.tool_card_border_color(cx))
+                            })
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(header_icon)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .when(!uri.is_empty(), |this| {
+                                        this.child(
+                                            Button::new(
+                                                SharedString::from(format!(
+                                                    "embedded-resource-uri-{entry_ix}-{context_ix}"
+                                                )),
+                                                uri_owned.clone(),
+                                            )
+                                            .style(ButtonStyle::Subtle)
+                                            .label_size(LabelSize::XSmall)
+                                            .color(Color::Accent)
+                                            .truncate(true)
+                                            .on_click(cx.listener({
+                                                let workspace = self.workspace.clone();
+                                                let uri_for_click = uri_owned.clone();
+                                                move |_, _, window, cx: &mut Context<Self>| {
+                                                    open_link(
+                                                        uri_for_click.clone(),
+                                                        &workspace,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .when_some(mime_type.clone(), |this, mime| {
+                                        this.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(cx.theme().colors().element_background)
+                                                .child(
+                                                    Label::new(mime)
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted)
+                                                        .buffer_font(cx),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(blob_size.filter(|&size| size > 0), |this, size| {
+                                        this.child(
+                                            Label::new(format_file_size(size, true))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
+                            )
+                            .when_some(copy_text, |this, text| {
+                                this.child(
+                                    CopyButton::new(copy_id, text)
+                                        .tooltip_label("Copy Resource Text"),
+                                )
+                            }),
+                    )
+                    .when(blob_size.is_some(), |this| {
+                        this.child(
+                            h_flex().px_2().py_1p5().gap_1p5().items_center().child(
+                                Label::new("Binary attachment")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    })
+                    .when_some(text_preview, |this, text| {
+                        this.child(
+                            div()
+                                .id(scroll_id)
+                                .w_full()
+                                .max_h(rems(20.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .text_xs()
+                                .text_color(cx.theme().colors().text)
+                                .child(if parse_as_ui && let Some(markdown) = resource_markdown {
+                                    self.render_markdown(
+                                        markdown,
+                                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div()
+                                        .font_family(
+                                            theme_settings::ThemeSettings::get_global(cx)
+                                                .buffer_font
+                                                .family
+                                                .clone(),
+                                        )
+                                        .child(text)
+                                        .into_any_element()
+                                }),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -12374,37 +13136,41 @@ impl ThreadView {
 
     fn render_resource_link(
         &self,
+        entry_ix: usize,
+        context_ix: usize,
         resource_link: &acp_v2::ResourceLink,
+        card_layout: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let selector = format!("acp-resource-link-{entry_ix}-{context_ix}");
         let uri: SharedString = resource_link.uri.clone().into();
         let is_file = resource_link.uri.strip_prefix("file://");
 
-        let Some(project) = self.project.upgrade() else {
-            return Empty.into_any_element();
-        };
-
-        let label: SharedString = if let Some(abs_path) = is_file {
+        let resolved_uri_label: SharedString = if let Some(abs_path) = is_file {
             // Split off an optional `#L<line>` fragment so the path still resolves.
             let (abs_path, fragment) = abs_path
                 .split_once('#')
                 .map_or((abs_path, None), |(path, fragment)| (path, Some(fragment)));
 
-            let path_label = if let Some(project_path) = project
-                .read(cx)
-                .project_path_for_absolute_path(&Path::new(abs_path), cx)
-                && let Some(worktree) = project
-                    .read(cx)
-                    .worktree_for_id(project_path.worktree_id, cx)
-            {
-                worktree
-                    .read(cx)
-                    .full_path(&project_path.path)
-                    .to_string_lossy()
-                    .to_string()
-            } else {
-                abs_path.to_string()
-            };
+            let path_label = self
+                .project
+                .upgrade()
+                .and_then(|project| {
+                    let project_path = project
+                        .read(cx)
+                        .project_path_for_absolute_path(&Path::new(abs_path), cx)?;
+                    let worktree = project
+                        .read(cx)
+                        .worktree_for_id(project_path.worktree_id, cx)?;
+                    Some(
+                        worktree
+                            .read(cx)
+                            .full_path(&project_path.path)
+                            .to_string_lossy()
+                            .to_string(),
+                    )
+                })
+                .unwrap_or_else(|| abs_path.to_string());
 
             match fragment {
                 Some(fragment) => format!("{path_label}#{fragment}").into(),
@@ -12414,32 +13180,161 @@ impl ThreadView {
             uri.clone()
         };
 
-        let button_id = SharedString::from(format!("item-{}", uri));
+        let primary_label: SharedString = resource_link
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .map(|title| SharedString::from(title.to_string()))
+            .or_else(|| {
+                (!resource_link.name.trim().is_empty())
+                    .then(|| SharedString::from(resource_link.name.clone()))
+            })
+            .unwrap_or_else(|| resolved_uri_label.clone());
+        let show_secondary_uri = primary_label.as_ref() != resolved_uri_label.as_ref();
+        let mime_type = resource_link
+            .mime_type
+            .as_ref()
+            .map(|mime| mime.0.to_string())
+            .filter(|mime| !mime.is_empty());
+        let file_size = resource_link.size.filter(|&size| size > 0);
+        let description = resource_link
+            .description
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(ToOwned::to_owned);
+
+        let start_icon = if let Some(abs_path) = is_file {
+            let path_without_fragment = abs_path
+                .split_once('#')
+                .map_or(abs_path, |(path, _)| path);
+            FileIcons::get_icon(Path::new(path_without_fragment), cx)
+                .map(|icon_path| {
+                    Icon::from_path(icon_path)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted)
+                })
+                .unwrap_or_else(|| {
+                    Icon::new(IconName::FileGeneric)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted)
+                })
+        } else {
+            Icon::new(IconName::Link)
+                .size(IconSize::XSmall)
+                .color(Color::Accent)
+        };
+
+        let button_id = SharedString::from(format!("resource-link-{entry_ix}-{context_ix}"));
 
         div()
-            .ml(rems(0.4))
-            .pl_2p5()
-            .border_l_1()
-            .border_color(self.tool_card_border_color(cx))
-            .overflow_hidden()
+            .debug_selector(move || selector.clone())
+            .map(|this| {
+                if card_layout {
+                    this.p_2().when(context_ix > 0, |this| {
+                        this.border_t_1()
+                            .border_color(self.tool_card_border_color(cx))
+                    })
+                } else {
+                    this.ml(rems(0.4))
+                        .px_3p5()
+                        .border_l_1()
+                        .border_color(self.tool_card_border_color(cx))
+                }
+            })
             .child(
-                Button::new(button_id, label)
-                    .label_size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate(true)
-                    .when(is_file.is_none(), |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ArrowUpRight)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
+                v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .bg(cx.theme().colors().surface_background.opacity(0.35))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Button::new(button_id, primary_label)
+                                        .style(ButtonStyle::Subtle)
+                                        .label_size(LabelSize::Small)
+                                        .color(if is_file.is_some() {
+                                            Color::Default
+                                        } else {
+                                            Color::Accent
+                                        })
+                                        .start_icon(start_icon)
+                                        .truncate(true)
+                                        .when(is_file.is_none(), |this| {
+                                            this.end_icon(
+                                                Icon::new(IconName::ArrowUpRight)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Accent),
+                                            )
+                                        })
+                                        .on_click(cx.listener({
+                                            let workspace = self.workspace.clone();
+                                            let uri_for_click = uri.clone();
+                                            move |_, _, window, cx: &mut Context<Self>| {
+                                                open_link(
+                                                    uri_for_click.clone(),
+                                                    &workspace,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                ),
+                            )
+                            .when(mime_type.is_some() || file_size.is_some(), |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .when_some(mime_type, |this, mime| {
+                                            this.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(cx.theme().colors().element_background)
+                                                    .child(
+                                                        Label::new(mime)
+                                                            .size(LabelSize::XSmall)
+                                                            .color(Color::Muted)
+                                                            .buffer_font(cx),
+                                                    ),
+                                            )
+                                        })
+                                        .when_some(file_size, |this, size| {
+                                            this.child(
+                                                Label::new(format_file_size(size, true))
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .when(show_secondary_uri, |this| {
+                        this.child(
+                            Label::new(resolved_uri_label)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
                         )
                     })
-                    .on_click(cx.listener({
-                        let workspace = self.workspace.clone();
-                        move |_, _, window, cx: &mut Context<Self>| {
-                            open_link(uri.clone(), &workspace, window, cx);
-                        }
-                    })),
+                    .when_some(description, |this, text| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().colors().text_muted)
+                                .child(text),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -12478,7 +13373,7 @@ impl ThreadView {
             })
             .child(if let Some(editor) = revealed_diff_editor {
                 editor.into_any_element()
-            } else if tool_progress && self.as_native_connection(cx).is_some() {
+            } else if tool_progress {
                 self.render_diff_loading(cx)
             } else {
                 Empty.into_any()
@@ -12493,12 +13388,28 @@ impl ThreadView {
         context_ix: usize,
         tool_call: &ToolCall,
         card_layout: bool,
+        parse_as_ui: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if parse_as_ui {
+            if let Some(parsed) = acp_output_parser::parse_json_text(markdown.read(cx).source())
+                && !matches!(parsed, ParsedToolOutput::PlainText(_))
+            {
+                return self.render_parsed_tool_output(
+                    entry_ix,
+                    context_ix,
+                    &parsed,
+                    card_layout,
+                    window,
+                    cx,
+                );
+            }
+        }
+
         let markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
-        let output = self
-            .render_numbered_read_file_output(
+        let output = if parse_as_ui {
+            self.render_numbered_read_file_output(
                 markdown.clone(),
                 entry_ix,
                 context_ix,
@@ -12509,16 +13420,19 @@ impl ThreadView {
             .unwrap_or_else(|| {
                 self.render_markdown(markdown, markdown_style, cx)
                     .into_any()
-            });
+            })
+        } else {
+            self.render_markdown(markdown, markdown_style, cx)
+                .into_any()
+        };
 
         v_flex()
             .gap_2()
             .map(|this| {
                 if card_layout {
-                    this.p_2().when(context_ix > 0, |this| {
-                        this.border_t_1()
-                            .border_color(self.tool_card_border_color(cx))
-                    })
+                    this.p_2()
+                        .border_t_1()
+                        .border_color(self.tool_card_border_color(cx))
                 } else {
                     this.ml(rems(0.4))
                         .px_3p5()
@@ -12528,7 +13442,1183 @@ impl ThreadView {
             })
             .text_xs()
             .text_color(cx.theme().colors().text_muted)
-            .child(output)
+            .child(
+                div()
+                    .id(("tool-call-markdown-scroll", entry_ix * 1024 + context_ix))
+                    .w_full()
+                    .max_h(rems(24.))
+                    .overflow_y_scroll()
+                    .child(output),
+            )
+            .into_any_element()
+    }
+
+    fn open_parsed_file_location(
+        &self,
+        path_text: &str,
+        line: Option<u32>,
+        column: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.upgrade() else {
+            return;
+        };
+        let candidate = Path::new(path_text);
+        let project_path = if candidate.is_absolute() {
+            project
+                .read(cx)
+                .project_path_for_absolute_path(candidate, cx)
+        } else {
+            project.read(cx).find_project_path(candidate, cx)
+        };
+        let open_task = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                if let Some(project_path) = project_path {
+                    workspace.open_path(project_path, None, true, window, cx)
+                } else {
+                    workspace.open_abs_path(
+                        candidate.to_path_buf(),
+                        OpenOptions {
+                            focus: Some(true),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                }
+            })
+            .log_err();
+        let Some(open_task) = open_task else {
+            return;
+        };
+
+        window
+            .spawn(cx, async move |cx| {
+                let item = open_task.await?;
+                let Some(active_editor) = item.downcast::<Editor>() else {
+                    return anyhow::Ok(());
+                };
+                if let Some(line_number) = line {
+                    let row = line_number.saturating_sub(1);
+                    let col = column.map_or(0, |value| value.saturating_sub(1));
+                    active_editor.update_in(cx, |editor, window, cx| {
+                        editor.change_selections(Default::default(), window, cx, |selections| {
+                            selections.select_ranges([Point::new(row, col)..Point::new(row, col)]);
+                        });
+                    })?;
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+    }
+
+    fn render_parsed_tool_output(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        parsed: &ParsedToolOutput,
+        card_layout: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let inner = self.render_parsed_tool_output_inner(
+            entry_ix,
+            content_ix,
+            parsed,
+            0,
+            window,
+            cx,
+        );
+
+        v_flex()
+            .w_full()
+            .map(|this| {
+                if card_layout {
+                    this.p_2()
+                        .border_t_1()
+                        .border_color(self.tool_card_border_color(cx))
+                } else {
+                    this.ml(rems(0.4))
+                        .px_3p5()
+                        .border_l_1()
+                        .border_color(self.tool_card_border_color(cx))
+                }
+            })
+            .child(inner)
+            .into_any_element()
+    }
+
+    fn render_parsed_tool_output_inner(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        parsed: &ParsedToolOutput,
+        depth: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match parsed {
+            ParsedToolOutput::CommandExecution(command) => {
+                self.render_parsed_command_execution(entry_ix, content_ix, command, cx)
+            }
+            ParsedToolOutput::McpResult(mcp) => {
+                self.render_parsed_mcp_result(entry_ix, content_ix, mcp, depth, window, cx)
+            }
+            ParsedToolOutput::SearchMatches(matches) => {
+                self.render_parsed_search_matches(entry_ix, content_ix, matches, cx)
+            }
+            ParsedToolOutput::UnifiedDiff(diff) => {
+                self.render_parsed_unified_diff(entry_ix, content_ix, diff, cx)
+            }
+            ParsedToolOutput::LinkResults(links) => {
+                self.render_parsed_link_results(entry_ix, content_ix, links, cx)
+            }
+            ParsedToolOutput::Error(error) => {
+                self.render_parsed_error_output(entry_ix, content_ix, error, cx)
+            }
+            ParsedToolOutput::StructuredData(node) => {
+                self.render_parsed_structured_root(entry_ix, content_ix, node, cx)
+            }
+            ParsedToolOutput::PlainText(text) => {
+                self.render_parsed_plain_text(entry_ix, content_ix, text, cx)
+            }
+        }
+    }
+
+    fn render_parsed_unified_diff(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        diff: &ParsedUnifiedDiff,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-diff-{entry_ix}-{content_ix}");
+        let status_colors = cx.theme().status();
+        let buffer_font = theme_settings::ThemeSettings::get_global(cx)
+            .buffer_font
+            .family
+            .clone();
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .gap_1p5()
+            .children(diff.files.iter().enumerate().map(|(file_ix, file)| {
+                let copy_id =
+                    SharedString::from(format!("copy-parsed-diff-{entry_ix}-{content_ix}-{file_ix}"));
+                let scroll_id = SharedString::from(format!(
+                    "parsed-diff-scroll-{entry_ix}-{content_ix}-{file_ix}"
+                ));
+                let file_text = file
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let title = file.header.clone().unwrap_or_else(|| "Diff".to_string());
+
+                v_flex()
+                    .w_full()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .bg(cx.theme().colors().surface_background.opacity(0.35))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(self.tool_card_border_color(cx))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::FileDiff)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Label::new(title)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Default)
+                                            .buffer_font(cx)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(file.additions > 0, |this| {
+                                        this.child(
+                                            Label::new(format!("+{}", file.additions))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Success)
+                                                .buffer_font(cx),
+                                        )
+                                    })
+                                    .when(file.deletions > 0, |this| {
+                                        this.child(
+                                            Label::new(format!("-{}", file.deletions))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Error)
+                                                .buffer_font(cx),
+                                        )
+                                    })
+                                    .child(
+                                        CopyButton::new(copy_id, file_text)
+                                            .tooltip_label("Copy Diff"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .w_full()
+                            .max_h(rems(22.))
+                            .overflow_y_scroll()
+                            .font_family(buffer_font.clone())
+                            .text_xs()
+                            .child(v_flex().w_full().children(file.lines.iter().map(|line| {
+                                let (bg_color, text_color) = match line.kind {
+                                    ParsedDiffLineKind::Addition => (
+                                        Some(status_colors.created_background.opacity(0.22)),
+                                        status_colors.created,
+                                    ),
+                                    ParsedDiffLineKind::Deletion => (
+                                        Some(status_colors.deleted_background.opacity(0.22)),
+                                        status_colors.deleted,
+                                    ),
+                                    ParsedDiffLineKind::HunkHeader => (
+                                        Some(status_colors.info_background.opacity(0.2)),
+                                        status_colors.info,
+                                    ),
+                                    ParsedDiffLineKind::FileHeader => {
+                                        (None, cx.theme().colors().text_muted)
+                                    }
+                                    ParsedDiffLineKind::Context => (None, cx.theme().colors().text),
+                                };
+                                div()
+                                    .w_full()
+                                    .px_2()
+                                    .when_some(bg_color, |this, bg| this.bg(bg))
+                                    .text_color(text_color)
+                                    .child(if line.text.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        line.text.clone()
+                                    })
+                            })))
+                            .when(file.truncated_count > 0, |this| {
+                                this.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .border_t_1()
+                                        .border_color(self.tool_card_border_color(cx))
+                                        .child(
+                                            Label::new(format!(
+                                                "+{} more lines",
+                                                file.truncated_count
+                                            ))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                        ),
+                                )
+                            }),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_parsed_command_execution(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        command: &ParsedCommandExecution,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-command-{entry_ix}-{content_ix}");
+        let status_colors = cx.theme().status();
+        let has_metadata_row = command.exit_code.is_some()
+            || command.duration_ms.is_some()
+            || command.command.is_some();
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .gap_1p5()
+            .when(has_metadata_row, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .when_some(command.exit_code, |this, exit_code| {
+                            let is_success = exit_code == 0;
+                            let (bg, border, text_color) = if is_success {
+                                (
+                                    status_colors.success_background,
+                                    status_colors.success_border,
+                                    Color::Success,
+                                )
+                            } else {
+                                (
+                                    status_colors.error_background,
+                                    status_colors.error_border,
+                                    Color::Error,
+                                )
+                            };
+                            this.child(
+                                h_flex()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg.opacity(0.35))
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(if is_success {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Close
+                                        })
+                                        .size(IconSize::XSmall)
+                                        .color(text_color),
+                                    )
+                                    .child(
+                                        Label::new(format!("Exit {exit_code}"))
+                                            .size(LabelSize::XSmall)
+                                            .color(text_color)
+                                            .buffer_font(cx),
+                                    ),
+                            )
+                        })
+                        .when_some(command.duration_ms, |this, duration_ms| {
+                            this.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(self.tool_card_border_color(cx))
+                                    .bg(cx.theme().colors().surface_background.opacity(0.5))
+                                    .child(
+                                        Label::new(format!("{duration_ms}ms"))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .buffer_font(cx),
+                                    ),
+                            )
+                        })
+                        .when_some(command.command.as_ref(), |this, command_text| {
+                            this.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().colors().element_background)
+                                    .child(
+                                        Label::new(command_text.clone())
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .buffer_font(cx),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .when_some(command.stdout.as_ref(), |this, stdout| {
+                let copy_id = SharedString::from(format!("copy-stdout-{entry_ix}-{content_ix}"));
+                let scroll_id =
+                    SharedString::from(format!("parsed-stdout-scroll-{entry_ix}-{content_ix}"));
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(self.tool_card_border_color(cx))
+                        .bg(cx.theme().colors().surface_background.opacity(0.35))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .border_b_1()
+                                .border_color(self.tool_card_border_color(cx))
+                                .child(
+                                    Label::new("Output")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    CopyButton::new(copy_id, stdout.clone())
+                                        .tooltip_label("Copy Output"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(scroll_id)
+                                .max_h(rems(20.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .text_xs()
+                                .font_family(theme_settings::ThemeSettings::get_global(cx).buffer_font.family.clone())
+                                .text_color(cx.theme().colors().text)
+                                .child(stdout.clone()),
+                        ),
+                )
+            })
+            .when_some(command.stderr.as_ref(), |this, stderr| {
+                let copy_id = SharedString::from(format!("copy-stderr-{entry_ix}-{content_ix}"));
+                let scroll_id =
+                    SharedString::from(format!("parsed-stderr-scroll-{entry_ix}-{content_ix}"));
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(status_colors.error_border)
+                        .bg(status_colors.error_background.opacity(0.2))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .border_b_1()
+                                .border_color(status_colors.error_border)
+                                .child(
+                                    Label::new("Stderr")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Error),
+                                )
+                                .child(
+                                    CopyButton::new(copy_id, stderr.clone())
+                                        .tooltip_label("Copy Stderr"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(scroll_id)
+                                .max_h(rems(16.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .text_xs()
+                                .font_family(theme_settings::ThemeSettings::get_global(cx).buffer_font.family.clone())
+                                .text_color(status_colors.error)
+                                .child(stderr.clone()),
+                        ),
+                )
+            })
+            .when_some(command.error.as_ref(), |this, error_message| {
+                this.child(self.render_parsed_error_output(
+                    entry_ix,
+                    content_ix,
+                    &ParsedErrorOutput {
+                        title: None,
+                        code: None,
+                        message: error_message.clone(),
+                        details: None,
+                    },
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_parsed_mcp_result(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        mcp: &ParsedMcpResult,
+        depth: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-mcp-{entry_ix}-{content_ix}");
+        let status_colors = cx.theme().status();
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .gap_1p5()
+            .when(mcp.is_error || mcp.error_message.is_some(), |this| {
+                let message = mcp
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "MCP tool returned an error.".to_string());
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .p_2()
+                        .gap_1p5()
+                        .items_start()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(status_colors.error_border)
+                        .bg(status_colors.error_background.opacity(0.2))
+                        .child(
+                            Icon::new(IconName::XCircle)
+                                .size(IconSize::Small)
+                                .color(Color::Error),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(status_colors.error)
+                                .child(message),
+                        ),
+                )
+            })
+            .children(mcp.text_blocks.iter().enumerate().map(|(text_ix, text)| {
+                let copy_id =
+                    SharedString::from(format!("copy-mcp-text-{entry_ix}-{content_ix}-{text_ix}"));
+                let scroll_id = SharedString::from(format!(
+                    "parsed-mcp-text-scroll-{entry_ix}-{content_ix}-{text_ix}"
+                ));
+                v_flex()
+                    .w_full()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .bg(cx.theme().colors().surface_background.opacity(0.35))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .px_1p5()
+                            .py_0p5()
+                            .border_b_1()
+                            .border_color(self.tool_card_border_color(cx))
+                            .child(
+                                CopyButton::new(copy_id, text.clone()).tooltip_label("Copy Text"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .max_h(rems(20.))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().colors().text)
+                            .child(text.clone()),
+                    )
+            }))
+            .when_some(mcp.nested_output.as_deref(), |this, nested| {
+                if depth < 3 {
+                    this.child(self.render_parsed_tool_output_inner(
+                        entry_ix,
+                        content_ix + 100,
+                        nested,
+                        depth + 1,
+                        window,
+                        cx,
+                    ))
+                } else {
+                    this
+                }
+            })
+            .when(!mcp.links.is_empty(), |this| {
+                this.child(self.render_parsed_link_results(
+                    entry_ix,
+                    content_ix + 200,
+                    &mcp.links,
+                    cx,
+                ))
+            })
+            .when_some(mcp.structured_content.as_ref(), |this, structured| {
+                this.child(self.render_parsed_structured_root(
+                    entry_ix,
+                    content_ix + 300,
+                    structured,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_parsed_search_matches(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        matches: &[ParsedSearchMatch],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-matches-{entry_ix}-{content_ix}");
+        let scroll_id =
+            SharedString::from(format!("parsed-matches-scroll-{entry_ix}-{content_ix}"));
+        let has_line_numbers = matches.iter().any(|item| item.line.is_some());
+        let count_label = if has_line_numbers {
+            if matches.len() == 1 {
+                "1 match".to_string()
+            } else {
+                format!("{} matches", matches.len())
+            }
+        } else {
+            pluralize("file", matches.len())
+        };
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::MagnifyingGlass)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(count_label)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(
+                div()
+                    .id(scroll_id)
+                    .w_full()
+                    .max_h(rems(20.))
+                    .overflow_y_scroll()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .child(
+                        v_flex().w_full().children(matches.iter().enumerate().map(
+                            |(match_ix, item)| {
+                                let path_for_click = item.path.clone();
+                                let line_for_click = item.line;
+                                let column_for_click = item.column;
+                                let display_path = match item.line {
+                                    Some(line) => match item.column {
+                                        Some(col) => format!("{}:{line}:{col}", item.path),
+                                        None => format!("{}:{line}", item.path),
+                                    },
+                                    None => item.path.clone(),
+                                };
+                                let file_icon = FileIcons::get_icon(Path::new(&item.path), cx)
+                                    .map(|icon_path| {
+                                        Icon::from_path(icon_path)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        Icon::new(IconName::File)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted)
+                                    });
+
+                                v_flex()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_0p5()
+                                    .when(match_ix > 0, |this| {
+                                        this.border_t_1()
+                                            .border_color(self.tool_card_border_color(cx))
+                                    })
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!(
+                                                "parsed-match-{entry_ix}-{content_ix}-{match_ix}"
+                                            )),
+                                            display_path,
+                                        )
+                                        .style(ButtonStyle::Subtle)
+                                        .label_size(LabelSize::XSmall)
+                                        .color(Color::Default)
+                                        .start_icon(file_icon)
+                                        .truncate(true)
+                                        .on_click(cx.listener(
+                                            move |this: &mut Self,
+                                                  _,
+                                                  window,
+                                                  cx: &mut Context<Self>| {
+                                                this.open_parsed_file_location(
+                                                    &path_for_click,
+                                                    line_for_click,
+                                                    column_for_click,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    )
+                                    .when_some(item.snippet.as_ref(), |this, snippet| {
+                                        this.child(
+                                            div()
+                                                .pl_4()
+                                                .text_xs()
+                                                .font_family(theme_settings::ThemeSettings::get_global(cx).buffer_font.family.clone())
+                                                .text_color(cx.theme().colors().text_muted)
+                                                .truncate()
+                                                .child(snippet.clone()),
+                                        )
+                                    })
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_parsed_link_results(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        links: &[ParsedLinkResult],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-links-{entry_ix}-{content_ix}");
+        let scroll_id = SharedString::from(format!("parsed-links-scroll-{entry_ix}-{content_ix}"));
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .child(
+                div()
+                    .id(scroll_id)
+                    .w_full()
+                    .max_h(rems(20.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex().w_full().gap_1p5().children(links.iter().enumerate().map(
+                            |(link_ix, link)| {
+                                let url_for_click: SharedString = link.url.clone().into();
+                                v_flex()
+                                    .w_full()
+                                    .p_2()
+                                    .gap_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(self.tool_card_border_color(cx))
+                                    .bg(cx.theme().colors().surface_background.opacity(0.35))
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!(
+                                                "parsed-link-{entry_ix}-{content_ix}-{link_ix}"
+                                            )),
+                                            link.title.clone(),
+                                        )
+                                        .style(ButtonStyle::Subtle)
+                                        .label_size(LabelSize::Small)
+                                        .color(Color::Accent)
+                                        .end_icon(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        )
+                                        .truncate(true)
+                                        .on_click(cx.listener({
+                                            let workspace = self.workspace.clone();
+                                            move |_, _, window, cx: &mut Context<Self>| {
+                                                open_link(
+                                                    url_for_click.clone(),
+                                                    &workspace,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        Label::new(link.url.clone())
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    )
+                                    .when_some(link.snippet.as_ref(), |this, snippet| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().colors().text)
+                                                .child(snippet.clone()),
+                                        )
+                                    })
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_parsed_error_output(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        error: &ParsedErrorOutput,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-error-{entry_ix}-{content_ix}");
+        let status_colors = cx.theme().status();
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .p_2()
+            .gap_1p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(status_colors.error_border)
+            .bg(status_colors.error_background.opacity(0.2))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::XCircle)
+                            .size(IconSize::Small)
+                            .color(Color::Error),
+                    )
+                    .child(
+                        Label::new(error.title.clone().unwrap_or_else(|| "Error".to_string()))
+                            .size(LabelSize::Small)
+                            .color(Color::Error),
+                    )
+                    .when_some(error.code.as_ref(), |this, code| {
+                        this.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(status_colors.error_border)
+                                .child(
+                                    Label::new(code.clone())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Error)
+                                        .buffer_font(cx),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(status_colors.error)
+                    .child(error.message.clone()),
+            )
+            .when_some(error.details.as_ref(), |this, details| {
+                let id_prefix = format!("{entry_ix}-{content_ix}-err");
+                this.child(self.render_parsed_structured_node(details, &id_prefix, 1, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_parsed_structured_root(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        node: &ParsedStructuredNode,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-kv-{entry_ix}-{content_ix}");
+        let scroll_id = SharedString::from(format!("parsed-kv-scroll-{entry_ix}-{content_ix}"));
+        let id_prefix = format!("{entry_ix}-{content_ix}");
+
+        div()
+            .debug_selector(move || selector.clone())
+            .id(scroll_id)
+            .w_full()
+            .max_h(rems(20.))
+            .overflow_y_scroll()
+            .child(self.render_parsed_structured_node(node, &id_prefix, 0, cx))
+            .into_any_element()
+    }
+
+    fn render_parsed_structured_node(
+        &self,
+        node: &ParsedStructuredNode,
+        id_prefix: &str,
+        depth: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match node {
+            ParsedStructuredNode::Scalar(scalar) => match scalar {
+                ParsedScalar::Null => div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(cx.theme().colors().element_background)
+                    .child(
+                        Label::new("null")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .buffer_font(cx),
+                    )
+                    .into_any_element(),
+                ParsedScalar::Bool(flag) => {
+                    let status_colors = cx.theme().status();
+                    let (bg, border, color) = if *flag {
+                        (
+                            status_colors.success_background,
+                            status_colors.success_border,
+                            Color::Success,
+                        )
+                    } else {
+                        (
+                            cx.theme().colors().element_background,
+                            self.tool_card_border_color(cx),
+                            Color::Muted,
+                        )
+                    };
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg.opacity(0.4))
+                        .child(
+                            Label::new(if *flag { "true" } else { "false" })
+                                .size(LabelSize::XSmall)
+                                .color(color)
+                                .buffer_font(cx),
+                        )
+                        .into_any_element()
+                }
+                ParsedScalar::Number(number) => Label::new(number.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Default)
+                    .buffer_font(cx)
+                    .into_any_element(),
+                ParsedScalar::String(text) => {
+                    if text.starts_with("http://") || text.starts_with("https://") {
+                        let url_for_click: SharedString = text.clone().into();
+                        let button_id = SharedString::from(format!("kv-url-{id_prefix}"));
+                        Button::new(button_id, text.clone())
+                            .style(ButtonStyle::Subtle)
+                            .label_size(LabelSize::XSmall)
+                            .color(Color::Accent)
+                            .end_icon(
+                                Icon::new(IconName::ArrowUpRight)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Accent),
+                            )
+                            .truncate(true)
+                            .on_click(cx.listener({
+                                let workspace = self.workspace.clone();
+                                move |_, _, window, cx: &mut Context<Self>| {
+                                    open_link(url_for_click.clone(), &workspace, window, cx);
+                                }
+                            }))
+                            .into_any_element()
+                    } else if text.contains('\n') {
+                        div()
+                            .w_full()
+                            .p_1p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(self.tool_card_border_color(cx))
+                            .bg(cx.theme().colors().surface_background.opacity(0.35))
+                            .text_xs()
+                            .font_family(theme_settings::ThemeSettings::get_global(cx).buffer_font.family.clone())
+                            .text_color(cx.theme().colors().text)
+                            .child(text.clone())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().colors().text)
+                            .child(text.clone())
+                            .into_any_element()
+                    }
+                }
+            },
+            ParsedStructuredNode::List {
+                items,
+                truncated_count,
+            } => v_flex()
+                .w_full()
+                .gap_1()
+                .when(items.is_empty(), |this| {
+                    this.child(
+                        Label::new("Empty list")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .children(items.iter().enumerate().map(|(item_idx, item)| {
+                    let child_prefix = format!("{id_prefix}-{item_idx}");
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_start()
+                        .child(
+                            Label::new("•")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(div().flex_1().child(self.render_parsed_structured_node(
+                            item,
+                            &child_prefix,
+                            depth + 1,
+                            cx,
+                        )))
+                }))
+                .when(*truncated_count > 0, |this| {
+                    this.child(
+                        Label::new(format!("+{truncated_count} more items"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .into_any_element(),
+            ParsedStructuredNode::Object {
+                entries,
+                truncated_count,
+            } => v_flex()
+                .w_full()
+                .rounded_sm()
+                .border_1()
+                .border_color(self.tool_card_border_color(cx))
+                .bg(cx.theme().colors().surface_background.opacity(if depth == 0 {
+                    0.35
+                } else {
+                    0.2
+                }))
+                .when(entries.is_empty(), |this| {
+                    this.p_2().child(
+                        Label::new("Empty object")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .children(entries.iter().enumerate().map(|(entry_idx, (key, value))| {
+                    let child_prefix = format!("{id_prefix}-{entry_idx}");
+                    let is_nested = matches!(
+                        value,
+                        ParsedStructuredNode::Object { .. } | ParsedStructuredNode::List { .. }
+                    ) || matches!(
+                        value,
+                        ParsedStructuredNode::Scalar(ParsedScalar::String(text)) if text.contains('\n')
+                    );
+
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .when(entry_idx > 0, |this| {
+                            this.border_t_1()
+                                .border_color(self.tool_card_border_color(cx))
+                        })
+                        .child(if is_nested {
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    Label::new(format_property_key(key))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .child(self.render_parsed_structured_node(
+                                    value,
+                                    &child_prefix,
+                                    depth + 1,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        } else {
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_start()
+                                .justify_between()
+                                .child(
+                                    div().min_w(rems(7.)).child(
+                                        Label::new(format_property_key(key))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                                )
+                                .child(div().flex_1().child(self.render_parsed_structured_node(
+                                    value,
+                                    &child_prefix,
+                                    depth + 1,
+                                    cx,
+                                )))
+                                .into_any_element()
+                        })
+                }))
+                .when(*truncated_count > 0, |this| {
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(self.tool_card_border_color(cx))
+                            .child(
+                                Label::new(format!("+{truncated_count} more fields"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        }
+    }
+
+    fn render_parsed_plain_text(
+        &self,
+        entry_ix: usize,
+        content_ix: usize,
+        text: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("acp-parsed-output-text-{entry_ix}-{content_ix}");
+        let copy_id = SharedString::from(format!("copy-parsed-text-{entry_ix}-{content_ix}"));
+        let scroll_id = SharedString::from(format!("parsed-text-scroll-{entry_ix}-{content_ix}"));
+
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .rounded_sm()
+            .border_1()
+            .border_color(self.tool_card_border_color(cx))
+            .bg(cx.theme().colors().surface_background.opacity(0.35))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .px_1p5()
+                    .py_0p5()
+                    .border_b_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .child(CopyButton::new(copy_id, text.to_string()).tooltip_label("Copy Output")),
+            )
+            .child(
+                div()
+                    .id(scroll_id)
+                    .max_h(rems(20.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .text_xs()
+                    .text_color(cx.theme().colors().text)
+                    .child(text.to_string()),
+            )
             .into_any_element()
     }
 
@@ -12541,15 +14631,18 @@ impl ThreadView {
         markdown_style: MarkdownStyle,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let is_read_file = tool_call
-            .tool_name
-            .as_ref()
-            .is_some_and(|tool_name| tool_name.as_ref() == "read_file");
+        let is_read_file = matches!(tool_call.kind(), acp_v2::ToolKind::Read)
+            || tool_call.tool_name.as_deref().is_some_and(|tool_name| {
+                tool_name.eq_ignore_ascii_case("read_file")
+                    || tool_name.eq_ignore_ascii_case("read")
+            });
         if !is_read_file {
             return None;
         }
 
-        let parsed = parse_cat_numbered_markdown_code_block(markdown.read(cx).source())?;
+        let source = markdown.read(cx).source();
+        let parsed = parse_cat_numbered_markdown_code_block(source)
+            .or_else(|| parse_cat_numbered_code(source.trim_end()))?;
         Some(
             CatNumberedCodeBlock {
                 markdown,

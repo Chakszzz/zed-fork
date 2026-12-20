@@ -1104,6 +1104,10 @@ impl AgentThreadEntry {
                         .as_ref()
                         .is_some_and(has_pending_render)
                     || call
+                        .raw_output_markdown
+                        .as_ref()
+                        .is_some_and(has_pending_render)
+                    || call
                         .content()
                         .iter()
                         .filter_map(ToolCallContent::markdown)
@@ -1268,6 +1272,7 @@ pub struct ToolCall {
     pub raw_input: Option<serde_json::Value>,
     pub raw_input_markdown: Option<Entity<Markdown>>,
     pub raw_output: Option<serde_json::Value>,
+    pub raw_output_markdown: Option<Entity<Markdown>>,
     raw_output_content: Option<Box<ToolCallContent>>,
     /// Whether the agent accepts `tool_call/cancel` for this tool call.
     advertises_cancel: bool,
@@ -1534,6 +1539,10 @@ impl ToolCall {
         let raw_input_markdown = raw_input
             .as_ref()
             .and_then(|input| markdown_for_raw_output(input, &language_registry, cx));
+        let raw_output = patch.raw_output.take();
+        let raw_output_markdown = raw_output
+            .as_ref()
+            .and_then(|output| markdown_for_raw_output(output, &language_registry, cx));
         let meta = match patch.meta {
             ToolMetadataPatch::Legacy(meta) => meta,
             ToolMetadataPatch::Protocol(meta) => {
@@ -1573,7 +1582,8 @@ impl ToolCall {
             authorization: None,
             raw_input,
             raw_input_markdown,
-            raw_output: patch.raw_output.take(),
+            raw_output,
+            raw_output_markdown,
             raw_output_content: None,
             advertises_cancel: patch
                 .capabilities
@@ -1863,7 +1873,22 @@ impl ToolCall {
         }
 
         if !raw_output.is_undefined() {
-            self.raw_output = raw_output.take();
+            let raw_output = raw_output.take();
+            if self.raw_output != raw_output {
+                match (
+                    self.raw_output_markdown.as_ref(),
+                    raw_output.as_ref().and_then(raw_output_text),
+                ) {
+                    (Some(markdown), Some(text)) => update_markdown_in_place(markdown, &text, cx),
+                    (_, Some(text)) => {
+                        self.raw_output_markdown = Some(cx.new(|cx| {
+                            Markdown::new_deferred(text, Some(language_registry.clone()), cx)
+                        }));
+                    }
+                    (_, None) => self.raw_output_markdown = None,
+                }
+                self.raw_output = raw_output;
+            }
         }
         if output_changed {
             self.update_raw_output_content(&language_registry, cx);
@@ -1926,6 +1951,14 @@ impl ToolCall {
                 meta: None,
             }));
         }
+    }
+
+    pub fn has_structured_content(&self) -> bool {
+        !self.structured_content.is_empty()
+    }
+
+    pub fn structured_content(&self) -> &[ToolCallContent] {
+        &self.structured_content
     }
 
     pub fn content(&self) -> &[ToolCallContent] {
@@ -3196,6 +3229,13 @@ impl<'a> ContentBlockView<'a> {
     pub fn image(&self) -> Option<(&'a Arc<gpui::Image>, Option<gpui::Size<u32>>)> {
         match &self.render {
             RenderBlock::Image { image, dimensions } => Some((image, *dimensions)),
+            _ => None,
+        }
+    }
+
+    pub fn audio(&self) -> Option<&'a acp_v2::AudioContent> {
+        match self.source {
+            Some(acp_v2::ContentBlock::Audio(audio)) => Some(audio),
             _ => None,
         }
     }
@@ -18268,6 +18308,57 @@ mod tests {
             assert_eq!(index, 0);
             assert_eq!(call.content()[0].to_markdown(cx), "refilled");
             assert_eq!(call.status(), ToolCallStatus::Completed);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_raw_output_markdown_preserved_alongside_structured_content(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let id = acp_v2::ToolCallId::new("raw-and-structured");
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(id.clone())
+                        .title("Run test")
+                        .content(vec!["summary output".into()])
+                        .raw_output(json!({"exit_code": 0, "stdout": "ok"})),
+                    cx,
+                )
+                .expect("initial upsert");
+            let (_, call) = thread.tool_call(&id).expect("tool call");
+            assert!(call.has_structured_content());
+            assert_eq!(call.content().len(), 1);
+            assert_eq!(call.content()[0].to_markdown(cx), "summary output");
+            let raw_markdown = call
+                .raw_output_markdown
+                .clone()
+                .expect("raw_output_markdown should exist alongside structured content");
+            assert!(raw_markdown.read(cx).source().contains("\"exit_code\": 0"));
+
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new(id.clone())
+                        .raw_output(json!({"exit_code": 1, "stderr": "boom"})),
+                    cx,
+                )
+                .expect("update raw output");
+            let (_, call) = thread.tool_call(&id).expect("tool call after update");
+            assert_eq!(call.raw_output_markdown.as_ref(), Some(&raw_markdown));
+            assert!(raw_markdown.read(cx).source().contains("\"stderr\": \"boom\""));
+
+            thread
+                .upsert_wire_tool_call(
+                    serde_json::from_value(json!({"toolCallId": id.0, "rawOutput": null}))
+                        .expect("clear raw output payload"),
+                    cx,
+                )
+                .expect("clear raw output");
+            let (_, call) = thread.tool_call(&id).expect("tool call after clear");
+            assert!(call.raw_output_markdown.is_none());
+            assert!(call.has_structured_content());
         });
     }
 

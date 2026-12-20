@@ -65,6 +65,7 @@ pub struct EntryViewState {
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
+    auto_expanded_tool_outputs: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
 }
@@ -89,6 +90,7 @@ impl EntryViewState {
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
+            auto_expanded_tool_outputs: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
     }
@@ -396,6 +398,40 @@ impl EntryViewState {
                     .iter()
                     .map(|buffer| buffer.entity_id())
                     .collect();
+                let is_tool_call_completed =
+                    matches!(tool_call.status(), acp_thread::ToolCallStatus::Completed);
+                let has_terminals = !terminals.is_empty();
+                let has_diffs = !diffs.is_empty() || !patch_hunk_buffers.is_empty();
+                let is_execute = matches!(tool_call.kind(), acp_v2::ToolKind::Execute);
+                let is_edit = matches!(tool_call.kind(), acp_v2::ToolKind::Edit) || has_diffs;
+                let has_content = !tool_call.content().is_empty();
+                let has_output_or_input = has_content || tool_call.raw_input.is_some();
+                let emit_new_view_events = matches!(tool_call_sync, ToolCallSync::Live);
+                let pending_output_event = if emit_new_view_events
+                    && !has_terminals
+                    && !has_diffs
+                    && has_output_or_input
+                {
+                    if is_execute && has_content {
+                        self.auto_expanded_tool_outputs
+                            .insert(id.clone())
+                            .then(|| ViewEvent::NewExecuteOutput(id.clone()))
+                    } else if !is_execute && !is_edit {
+                        self.auto_expanded_tool_outputs
+                            .insert(id.clone())
+                            .then(|| ViewEvent::NewToolOutput(id.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(view_event) = pending_output_event {
+                    cx.emit(EntryViewEvent {
+                        entry_index: index,
+                        view_event,
+                    });
+                }
 
                 let tool_call_entry =
                     if let Some(Entry::ToolCall(tool_call)) = self.entries.get_mut(index) {
@@ -420,10 +456,6 @@ impl EntryViewState {
                     restored_view_ids,
                     ..
                 } = tool_call_entry;
-
-                let is_tool_call_completed =
-                    matches!(tool_call.status(), acp_thread::ToolCallStatus::Completed);
-                let emit_new_view_events = matches!(tool_call_sync, ToolCallSync::Live);
 
                 if materialize_content {
                     for terminal in terminals {
@@ -668,6 +700,8 @@ pub struct EntryViewEvent {
 pub enum ViewEvent {
     NewDiff(acp_v2::ToolCallId),
     NewTerminal(acp_v2::ToolCallId),
+    NewExecuteOutput(acp_v2::ToolCallId),
+    NewToolOutput(acp_v2::ToolCallId),
     TerminalMovedToBackground(acp_v2::ToolCallId),
     MessageEditorEvent(Entity<MessageEditor>, MessageEditorEvent),
     OpenDiffLocation {
@@ -1174,6 +1208,102 @@ mod tests {
                 Some(Entry::AssistantMessage(_))
             ));
         });
+    }
+
+    #[gpui::test]
+    async fn test_tool_output_events_emit_once_per_tool_call(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({})).await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|_, cx| {
+                connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/project"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("new session should succeed");
+
+        let execute_id = acp_v2::ToolCallId::new("exec-text");
+        let read_id = acp_v2::ToolCallId::new("read-text");
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(execute_id.0.clone(), "cargo test")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .content(vec![acp_v1::ToolCallContent::Content(acp_v1::Content::new(
+                                "ok",
+                            ))]),
+                    ),
+                    cx,
+                )
+                .expect("execute tool call should apply");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(read_id.0.clone(), "Read file")
+                            .kind(acp_v1::ToolKind::Read)
+                            .content(vec![acp_v1::ToolCallContent::Content(acp_v1::Content::new(
+                                "contents",
+                            ))]),
+                    ),
+                    cx,
+                )
+                .expect("read tool call should apply");
+        });
+
+        let view_state = cx.new(|_cx| {
+            EntryViewState::new(
+                workspace.downgrade(),
+                project.downgrade(),
+                None,
+                Arc::new(RwLock::new(SessionCapabilities::default())),
+                "Test Agent".into(),
+            )
+        });
+        let emitted_events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let subscription = cx.update(|_, cx| {
+            let emitted_events = emitted_events.clone();
+            cx.subscribe(&view_state, move |_, event: &EntryViewEvent, _| {
+                match &event.view_event {
+                    ViewEvent::NewExecuteOutput(id) => {
+                        emitted_events
+                            .borrow_mut()
+                            .push(("execute", id.clone()));
+                    }
+                    ViewEvent::NewToolOutput(id) => {
+                        emitted_events.borrow_mut().push(("tool", id.clone()));
+                    }
+                    _ => {}
+                }
+            })
+        });
+
+        view_state.update_in(cx, |view_state, window, cx| {
+            view_state.sync_entry(0, &thread, window, cx);
+            view_state.sync_entry(1, &thread, window, cx);
+            // Re-syncing the same live tool calls must not re-emit auto-expand events.
+            view_state.sync_entry(0, &thread, window, cx);
+            view_state.sync_entry(1, &thread, window, cx);
+        });
+
+        assert_eq!(
+            *emitted_events.borrow(),
+            vec![("execute", execute_id), ("tool", read_id)]
+        );
+        drop(subscription);
     }
 
     fn init_test(cx: &mut TestAppContext) {

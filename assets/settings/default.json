@@ -1403,6 +1403,14 @@
     //
     // Default: true
     "expand_terminal_card": true,
+    // Whether to have tool call cards (read, search, fetch, MCP, etc.) in the agent panel expanded by default.
+    //
+    // Default: true
+    "expand_tool_call_card": true,
+    // Whether to show raw ACP tool call input and output payloads instead of parsed UI.
+    //
+    // Default: false
+    "show_raw_output": false,
     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     // The command is sent to the shell as if typed, so it is interpreted by your
     // configured shell (including on Windows and remote/WSL projects).
@@ -1420,8 +1428,8 @@
     "terminal_output_limit_bytes": 16384,
     // How thinking blocks should be displayed by default in the agent panel.
     //
-    // Default: auto
-    "thinking_display": "auto",
+    // Default: preview
+    "thinking_display": "preview",
     // Whether clicking the stop button on a running terminal tool should also cancel the agent's generation.
     // Note that this only applies to the stop button, not to ctrl+c inside the terminal.
     //
@@ -1748,9 +1756,9 @@
   // Control what info is collected by Zed.
   "telemetry": {
     // Send debug info like crash reports.
-    "diagnostics": true,
+    "diagnostics": false,
     // Send anonymized usage data like what languages you're using Zed with.
-    "metrics": true,
+    "metrics": false,
     // Allow sending requests to Anthropic models that cannot be offered with
     // Zero Data Retention
     "anthropic_retention": false,

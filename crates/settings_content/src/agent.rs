@@ -85,11 +85,11 @@ pub enum SidebarSide {
 pub enum ThinkingBlockDisplay {
     /// Thinking blocks fully expand during streaming, then auto-collapse
     /// when the model finishes thinking. Users can re-expand after collapse.
-    #[default]
     Auto,
     /// Thinking blocks auto-expand with a height constraint during streaming,
     /// then remain in their constrained state when complete. Users can click
     /// to fully expand or collapse.
+    #[default]
     Preview,
     /// Thinking blocks are always fully expanded by default (no height constraint).
     AlwaysExpanded,
@@ -353,6 +353,14 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub expand_terminal_card: Option<bool>,
+    /// Whether to have non-edit, non-terminal tool call cards (such as read, search, fetch, and MCP tools) expanded by default in the agent panel.
+    ///
+    /// Default: true
+    pub expand_tool_call_card: Option<bool>,
+    /// Whether to show raw ACP tool call input and output payloads instead of parsed UI.
+    ///
+    /// Default: false
+    pub show_raw_output: Option<bool>,
     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).
@@ -370,7 +378,7 @@ pub struct AgentSettingsContent {
     pub terminal_output_limit_bytes: Option<u64>,
     /// How thinking blocks should be displayed by default in the agent panel.
     ///
-    /// Default: auto
+    /// Default: preview
     pub thinking_display: Option<ThinkingBlockDisplay>,
     /// Whether clicking the stop button on a running terminal tool should also cancel the agent's generation.
     /// Note that this only applies to the stop button, not to ctrl+c inside the terminal.
