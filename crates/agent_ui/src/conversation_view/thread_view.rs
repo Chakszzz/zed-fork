@@ -9863,12 +9863,14 @@ impl ThreadView {
         } else {
             input_meta.explicit_summary.or(input_meta.explicit_action)
         };
-        let working_dir = explicit_summary.unwrap_or_else(|| {
-            working_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "current directory".to_string())
-        });
+        let working_dir_text = working_dir
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "current directory".to_string());
+        let header_label_tooltip = explicit_summary
+            .is_some()
+            .then(|| format!("Working directory: {working_dir_text}"));
+        let working_dir = explicit_summary.unwrap_or(working_dir_text);
 
         let command_element = self.render_collapsible_command(
             header_group.clone(),
@@ -9926,6 +9928,9 @@ impl ThreadView {
             is_expanded,
         )
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
+        .when_some(header_label_tooltip, |header, tooltip| {
+            header.label_tooltip(tooltip)
+        })
         .elapsed(time_elapsed)
         .running(!command_finished && !needs_confirmation)
         .when(has_raw_payload, |header| {
@@ -10446,9 +10451,8 @@ impl ThreadView {
             .flatten();
 
         let show_raw_output = self.is_raw_output_mode(&tool_call.id, cx);
-        let has_raw_payload = tool_call.raw_input_markdown.is_some()
-            || tool_call.raw_output_markdown.is_some()
-            || tool_call.raw_output.is_some();
+        let has_raw_payload =
+            tool_call.raw_input_markdown.is_some() || tool_call.raw_output_markdown.is_some();
         let can_toggle_raw_output = has_raw_payload || !tool_call.content().is_empty();
 
         let should_show_confirmation_raw_input =
@@ -10655,6 +10659,10 @@ impl ThreadView {
                             tool_call
                                 .raw_output
                                 .as_ref()
+                                .filter(|raw_output| {
+                                    !(matches!(tool_call.kind(), acp_v2::ToolKind::Read)
+                                        && raw_output.is_string())
+                                })
                                 .and_then(acp_output_parser::parse_raw_output)
                         })
                         .flatten()
@@ -13674,7 +13682,10 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if parse_as_ui {
+        // Read tools return file contents verbatim; guessing structure there turns a
+        // package.json into a data tree or a .gitignore into a clickable file list.
+        let is_file_contents = matches!(tool_call.kind(), acp_v2::ToolKind::Read);
+        if parse_as_ui && !is_file_contents {
             if let Some(parsed) = acp_output_parser::parse_json_text(markdown.read(cx).source())
                 && !matches!(parsed, ParsedToolOutput::PlainText(_))
             {
@@ -13756,6 +13767,24 @@ impl ThreadView {
         } else {
             project.read(cx).find_project_path(candidate, cx)
         };
+        // A relative path outside the project would otherwise be resolved against Zed's own
+        // process directory and open an empty buffer for a file that does not exist.
+        if project_path.is_none() && !candidate.is_absolute() {
+            if let Some(workspace) = self.workspace.upgrade() {
+                let message = format!("File not found in project: {path_text}");
+                workspace.update(cx, |workspace, cx| {
+                    let toast = StatusToast::new(message, cx, |this, _cx| {
+                        this.icon(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::Small)
+                                .color(Color::Warning),
+                        )
+                    });
+                    workspace.toggle_status_toast(toast, cx);
+                });
+            }
+            return;
+        }
         let open_task = self
             .workspace
             .update(cx, |workspace, cx| {

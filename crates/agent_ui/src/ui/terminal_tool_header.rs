@@ -19,6 +19,7 @@ pub struct TerminalToolHeader {
     id: SharedString,
     hover_group: SharedString,
     working_dir: SharedString,
+    label_tooltip: Option<SharedString>,
     is_expanded: bool,
     elapsed: Option<Duration>,
     running: bool,
@@ -46,6 +47,7 @@ impl TerminalToolHeader {
             id: id.into(),
             hover_group: hover_group.into(),
             working_dir: working_dir.into(),
+            label_tooltip: None,
             is_expanded,
             elapsed: None,
             running: false,
@@ -61,6 +63,11 @@ impl TerminalToolHeader {
             rounded_top: false,
             rounded_bottom: false,
         }
+    }
+
+    pub fn label_tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.label_tooltip = Some(tooltip.into());
+        self
     }
 
     pub fn rounded_corners(mut self, top: bool, bottom: bool) -> Self {
@@ -137,6 +144,7 @@ impl RenderOnce for TerminalToolHeader {
             id,
             hover_group,
             working_dir,
+            label_tooltip,
             is_expanded,
             elapsed,
             running,
@@ -171,13 +179,21 @@ impl RenderOnce for TerminalToolHeader {
             .justify_between()
             .rounded_t_md()
             .child(
-                div().w_full().min_w_0().overflow_hidden().child(
-                    Label::new(working_dir)
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate_start(),
-                ),
+                div()
+                    .id(child_id("label"))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when_some(label_tooltip, |this, tooltip| {
+                        this.tooltip(Tooltip::text(tooltip))
+                    })
+                    .child(
+                        Label::new(working_dir)
+                            .buffer_font(cx)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate_start(),
+                    ),
             )
             .when_some(extra_action_slot, |header, action| header.child(action))
             .child(

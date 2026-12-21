@@ -338,8 +338,15 @@ fn strip_single_code_fence(text: &str) -> Option<&str> {
         return None;
     }
     let inner = body.strip_suffix("```")?;
-    // Ensure there is no inner closing fence indicating multiple fenced blocks.
-    if inner.contains("```") {
+    if !inner.is_empty() && !inner.ends_with('\n') {
+        return None;
+    }
+    // Only a fence at the start of a line closes the block; backticks inside JSON strings
+    // (e.g. markdown embedded in a tool result) must not be mistaken for a second block.
+    if inner
+        .lines()
+        .any(|line| line.trim_start().starts_with("```"))
+    {
         return None;
     }
     Some(inner)
@@ -1005,6 +1012,8 @@ fn looks_like_file_path(candidate: &str) -> bool {
         || candidate.contains('\r')
         || candidate.starts_with("http://")
         || candidate.starts_with("https://")
+        || candidate.starts_with('!')
+        || candidate.contains(['*', '?'])
     {
         return false;
     }
@@ -1016,7 +1025,11 @@ fn looks_like_file_path(candidate: &str) -> bool {
             && extension.len() <= 10
             && extension
                 .chars()
-                .all(|character| character.is_ascii_alphanumeric());
+                .all(|character| character.is_ascii_alphanumeric())
+            // Rejects version numbers and decimals such as `1.0` or `3.14`.
+            && extension
+                .chars()
+                .any(|character| character.is_ascii_alphabetic());
     }
     false
 }
@@ -1052,7 +1065,9 @@ fn parse_grep_line(line: &str) -> Option<ParsedSearchMatch> {
         return None;
     }
 
-    let (path, remainder) = trimmed.split_once(':')?;
+    let drive_prefix_len = windows_drive_prefix_len(trimmed);
+    let (path_after_drive, remainder) = trimmed.get(drive_prefix_len..)?.split_once(':')?;
+    let path = trimmed.get(..drive_prefix_len + path_after_drive.len())?;
     if !looks_like_file_path(path) {
         return None;
     }
@@ -1079,6 +1094,16 @@ fn parse_grep_line(line: &str) -> Option<ParsedSearchMatch> {
         column,
         snippet: (!snippet.is_empty()).then(|| snippet.to_string()),
     })
+}
+
+/// Length of a leading `C:\` or `C:/` drive prefix, so the drive colon is not taken as the
+/// `path:line` separator in grep output.
+fn windows_drive_prefix_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    match bytes {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => 3,
+        _ => 0,
+    }
 }
 
 fn parse_unified_diff(text: &str) -> Option<ParsedUnifiedDiff> {
@@ -1605,5 +1630,53 @@ mod tests {
             "{\"a\": 1}"
         );
         assert_eq!(unwrap_code_fence("plain command"), "plain command");
+    }
+
+    #[test]
+    fn test_unwrap_code_fence_with_backticks_inside_json_string() {
+        let fenced = "```json\n{\n  \"text\": \"```rust\\nfn main() {}\\n```\"\n}\n```";
+        assert_eq!(
+            unwrap_code_fence(fenced),
+            "{\n  \"text\": \"```rust\\nfn main() {}\\n```\"\n}"
+        );
+
+        let two_blocks = "```\nfirst\n```\n```\nsecond\n```";
+        assert_eq!(unwrap_code_fence(two_blocks), two_blocks);
+    }
+
+    #[test]
+    fn test_parse_grep_output_with_windows_absolute_paths() {
+        let parsed = parse_json_text(
+            "C:\\proj\\src\\main.rs:12:fn main() {}\nD:/proj/src/lib.rs:3:5:pub mod parser;",
+        )
+        .expect("should parse grep output");
+
+        assert_eq!(
+            parsed,
+            ParsedToolOutput::SearchMatches(vec![
+                ParsedSearchMatch {
+                    path: "C:\\proj\\src\\main.rs".to_string(),
+                    line: Some(12),
+                    column: None,
+                    snippet: Some("fn main() {}".to_string()),
+                },
+                ParsedSearchMatch {
+                    path: "D:/proj/src/lib.rs".to_string(),
+                    line: Some(3),
+                    column: Some(5),
+                    snippet: Some("pub mod parser;".to_string()),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn test_file_list_heuristic_rejects_globs_and_version_numbers() {
+        assert_eq!(parse_json_text("*.log\nbuild.txt"), None);
+        assert_eq!(parse_json_text("1.0\n3.14"), None);
+        assert!(matches!(
+            parse_json_text("Cargo.toml\napp/[id]/page.tsx"),
+            Some(ParsedToolOutput::SearchMatches(_))
+        ));
     }
 }
